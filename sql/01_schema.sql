@@ -246,7 +246,7 @@ CREATE INDEX IF NOT EXISTS idx_kb_chunks_hnsw_g_1536 ON knowledgebase.chunks USI
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_hnsw_g_1024 ON knowledgebase.chunks USING hnsw (((embedding)::vector(1024)) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE tenant_id IS NULL AND vector_dims(embedding) = 1024;
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_hnsw_all_1536 ON knowledgebase.chunks USING hnsw (((embedding)::vector(1536)) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE vector_dims(embedding) = 1536;
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_hnsw_all_1024 ON knowledgebase.chunks USING hnsw (((embedding)::vector(1024)) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE vector_dims(embedding) = 1024;
-CREATE INDEX IF NOT EXISTS idx_kb_chunks_fts ON knowledgebase.chunks USING gin(search_vector);
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_fts ON knowledgebase.chunks USING gin(search_vector) WITH (fastupdate = off);
 CREATE INDEX IF NOT EXISTS idx_kb_facets_parent ON knowledgebase.facets(parent_facet_id);
 CREATE INDEX IF NOT EXISTS idx_kb_facets_type ON knowledgebase.facets(facet_type);
 CREATE INDEX IF NOT EXISTS idx_kb_doc_facets_facet ON knowledgebase.document_facets(facet_id);

@@ -190,6 +190,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
             p_kb_token := '{self.token}',
             p_query := 'quantum cryptography protocol'::text,
             p_query_embedding := NULL::vector,
+            p_facet_keys := ARRAY['test_ai', 'test_databases'],
             p_vector_weight := 0.0,
             p_text_weight := 1.0,
             p_match_count := 1

@@ -175,6 +175,15 @@ class TestSecurity(unittest.TestCase):
             self.assertIn("authorized_docs AS MATERIALIZED", sql)
             self.assertIn("(c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))", sql)
 
+        gin_mig = (
+            root / "supabase" / "migrations" / "20261126000008_fast_gin_fts_and_definer_rls_search.sql"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fastupdate = off", schema_sql)
+        self.assertIn("fastupdate = off", gin_mig)
+        for sql in (functions_sql, gin_mig):
+            self.assertIn("rls_acl_groups AS MATERIALIZED", sql)
+            self.assertIn("IF auth.uid() IS NULL AND NOT v_is_admin THEN", sql)
+
         # Verify chunker never starts a chunk mid-word when overlapping
         text = " ".join(f"word{i:03d}_payload" for i in range(60))
         chunks = chunk_text(text, chunk_size=120, chunk_overlap=35)

@@ -946,6 +946,12 @@ BEGIN
             ) AS rrf_score
         FROM vector_candidates vc
         FULL OUTER JOIN fts_candidates fc ON vc.chunk_id = fc.chunk_id
+    ),
+    top_candidates AS (
+        SELECT *
+        FROM fused
+        ORDER BY rrf_score DESC
+        LIMIT GREATEST(COALESCE(p_match_count, 5), 1)
     )
     SELECT
         c.id AS chunk_id,
@@ -955,17 +961,16 @@ BEGIN
         c.content AS chunk_text,
         c.metadata ->> 'facet_path' AS facet_path,
         c.metadata AS metadata,
-        fused.vector_similarity AS vector_score,
-        fused.text_score AS text_score,
-        fused.rrf_score AS hybrid_score,
-        fused.vector_rank,
-        fused.text_rank
-    FROM fused
-    JOIN knowledgebase.chunks c ON c.id = fused.chunk_id
+        tc.vector_similarity AS vector_score,
+        tc.text_score AS text_score,
+        tc.rrf_score AS hybrid_score,
+        tc.vector_rank,
+        tc.text_rank
+    FROM top_candidates tc
+    JOIN knowledgebase.chunks c ON c.id = tc.chunk_id
     JOIN knowledgebase.documents d ON d.id = c.document_id
     LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-    ORDER BY fused.rrf_score DESC, d.title ASC
-    LIMIT GREATEST(COALESCE(p_match_count, 5), 1);
+    ORDER BY tc.rrf_score DESC, d.title ASC;
 END;
 $$;
 
@@ -1130,6 +1135,12 @@ BEGIN
             ) AS rrf_score
         FROM vector_candidates vc
         FULL OUTER JOIN fts_candidates fc ON vc.chunk_id = fc.chunk_id
+    ),
+    top_candidates AS (
+        SELECT *
+        FROM fused
+        ORDER BY rrf_score DESC
+        LIMIT GREATEST(COALESCE(p_match_count, 5), 1)
     )
     SELECT
         c.id AS chunk_id,
@@ -1139,17 +1150,16 @@ BEGIN
         c.content AS chunk_text,
         c.metadata ->> 'facet_path' AS facet_path,
         c.metadata AS metadata,
-        fused.vector_similarity AS vector_score,
-        fused.text_score AS text_score,
-        fused.rrf_score AS hybrid_score,
-        fused.vector_rank,
-        fused.text_rank
-    FROM fused
-    JOIN knowledgebase.chunks c ON c.id = fused.chunk_id
+        tc.vector_similarity AS vector_score,
+        tc.text_score AS text_score,
+        tc.rrf_score AS hybrid_score,
+        tc.vector_rank,
+        tc.text_rank
+    FROM top_candidates tc
+    JOIN knowledgebase.chunks c ON c.id = tc.chunk_id
     JOIN knowledgebase.documents d ON d.id = c.document_id
     LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-    ORDER BY fused.rrf_score DESC, d.title ASC
-    LIMIT GREATEST(COALESCE(p_match_count, 5), 1);
+    ORDER BY tc.rrf_score DESC, d.title ASC;
 END;
 $$;
 

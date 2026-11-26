@@ -123,6 +123,41 @@ class TestSecurity(unittest.TestCase):
         with self.assertRaises(EasyRagConfigurationError):
             EasyRagClient(config=cfg, use_rls=True)
 
+    def test_tenant_scoped_row_helpers_and_hybrid_perf_validity(self):
+        root = Path(__file__).parents[1]
+        schema_sql = (root / "sql" / "01_schema.sql").read_text(encoding="utf-8")
+        functions_sql = (root / "sql" / "02_functions.sql").read_text(encoding="utf-8")
+        perf_mig = (root / "supabase" / "migrations" / "20260824000006_optimize_hybrid_search_query_plan.sql").read_text(encoding="utf-8")
+        rls_mig = (root / "supabase" / "migrations" / "20261126000006_fix_org_multitenancy_rls_and_fks.sql").read_text(encoding="utf-8")
+
+        for sql in (schema_sql, rls_mig):
+            for required in (
+                "can_read_document_row",
+                "can_write_document_row",
+                "can_insert_document",
+                "can_read_document",
+                "can_write_document",
+                "documents_select_scoped",
+                "documents_insert_scoped",
+                "documents_update_scoped",
+                "documents_delete_scoped",
+                "api.has_access",
+                "documents.read",
+                "documents.write",
+                "CASE WHEN p_scope_id IS NULL THEN NULL ELSE ARRAY[p_scope_id] END",
+                "api.can_read_global_scope(uuid)",
+            ):
+                self.assertIn(required, sql)
+            self.assertNotIn("api.has_permission", sql)
+            self.assertNotIn("EXCEPTION WHEN OTHERS THEN\n                NULL;", sql)
+            self.assertNotIn("EXCEPTION WHEN OTHERS THEN\n            NULL;", sql)
+
+        for sql in (schema_sql, perf_mig):
+            self.assertIn("idx_kb_chunks_hnsw_all_1536", sql)
+            self.assertIn("idx_kb_chunks_hnsw_all_1024", sql)
+        for sql in (functions_sql, perf_mig):
+            self.assertIn("top_candidates AS", sql)
+
 
 if __name__ == "__main__":
     unittest.main()

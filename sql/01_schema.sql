@@ -351,8 +351,8 @@ DECLARE
     v_scope_ids UUID[];
     v_has_access BOOLEAN;
 BEGIN
-    v_role := COALESCE(current_setting('request.jwt.claim.role', true), 'anon');
-    IF v_role = 'service_role' THEN
+    v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+    IF v_role IN ('postgres', 'supabase_admin', 'service_role') THEN
         RETURN TRUE;
     END IF;
 
@@ -460,8 +460,8 @@ DECLARE
     v_scope_ids UUID[];
     v_has_access BOOLEAN;
 BEGIN
-    v_role := COALESCE(current_setting('request.jwt.claim.role', true), 'anon');
-    IF v_role = 'service_role' THEN
+    v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+    IF v_role IN ('postgres', 'supabase_admin', 'service_role') THEN
         RETURN TRUE;
     END IF;
 

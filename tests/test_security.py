@@ -191,7 +191,14 @@ class TestSecurity(unittest.TestCase):
         for sql in (functions_sql, gin_mig):
             self.assertIn("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase FROM PUBLIC, anon;", sql)
             self.assertIn("REVOKE EXECUTE ON FUNCTION knowledgebase.drop_vector_index(INT, UUID) FROM authenticated;", sql)
+            self.assertNotIn("GRANT EXECUTE ON FUNCTION knowledgebase.get_navigation_facets_rls(TEXT) TO anon;", sql)
+            self.assertIn("d.tenant_id = v_tenant_id", sql)
+            self.assertIn("($13 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')", sql)
         self.assertNotIn("drop_vector_index(INT, UUID) TO service_role, authenticated", functions_sql)
+        # can_read/write_document_row must trust Postgres role/session_user, never forgeable JWT claim GUC
+        self.assertNotIn("current_setting('request.jwt.claim.role', true)", schema_sql)
+        self.assertIn("COALESCE(NULLIF(current_setting('role', true), 'none'), session_user)", schema_sql)
+        self.assertIn("COALESCE(NULLIF(current_setting('role', true), 'none'), session_user)", gin_mig)
 
         # Verify chunker never starts a chunk mid-word when overlapping
         text = " ".join(f"word{i:03d}_payload" for i in range(60))

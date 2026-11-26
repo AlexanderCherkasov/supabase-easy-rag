@@ -556,9 +556,13 @@ BEGIN
              AND ag.owner_id IS NOT DISTINCT FROM d.owner_id
              AND ag.top_level_category IS NOT DISTINCT FROM d.top_level_category
             WHERE (
-                ($10 IS NOT NULL AND ($11 IS NULL OR d.top_level_category = ANY($11)))
-                OR ($12 AND (($13 IS NOT NULL AND d.top_level_category = ANY($13)) OR d.top_level_category IS DISTINCT FROM 'system'))
-                OR ($10 IS NULL AND NOT $12 AND (($13 IS NOT NULL AND d.top_level_category = ANY($13)) OR d.top_level_category IS DISTINCT FROM 'system'))
+                ($10 IS NOT NULL
+                    AND ($11 IS NULL OR d.top_level_category = ANY($11))
+                    AND ($13 IS NULL OR d.top_level_category = ANY($13)))
+                OR ($10 IS NULL AND (
+                    ($13 IS NOT NULL AND d.top_level_category = ANY($13))
+                    OR ($13 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
+                ))
             )
             AND (
                 ($10 IS NULL AND NOT $12 AND (
@@ -1145,12 +1149,13 @@ BEGIN
         f.label,
         f.parent_facet_id,
         f.sort_order,
-        COUNT(df.document_id) AS document_count
+        COUNT(d.id) AS document_count
     FROM knowledgebase.facets f
     LEFT JOIN knowledgebase.document_facets df ON df.facet_id = f.id
-    LEFT JOIN knowledgebase.documents d ON d.id = df.document_id
+    LEFT JOIN knowledgebase.documents d
+      ON d.id = df.document_id
+     AND (v_tenant_id IS NULL OR d.tenant_id = v_tenant_id OR (d.tenant_id IS NULL AND d.owner_id = v_tenant_id))
     WHERE (p_facet_type IS NULL OR f.facet_type = p_facet_type)
-      AND (v_tenant_id IS NULL OR d.owner_id = v_tenant_id)
     GROUP BY f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order
     ORDER BY f.facet_type ASC, f.sort_order ASC, f.label ASC;
 END;
@@ -1209,4 +1214,3 @@ REVOKE ALL ON FUNCTION knowledgebase._search_chunks_rls_exec(
 GRANT EXECUTE ON FUNCTION knowledgebase._search_chunks_rls_exec(
     TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
 ) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION knowledgebase.get_navigation_facets_rls(TEXT) TO anon;

@@ -5,8 +5,13 @@
 -- 3. _search_chunks_hybrid_core() (service_role only) + _search_chunks_rls_exec()
 --    (SECURITY DEFINER, locked to auth.uid() IS NOT NULL and p_is_rls=TRUE),
 --    gated by SECURITY INVOKER search_chunks_hybrid_rls() (unforgeable current_user).
--- 4. Security: revoke default PUBLIC EXECUTE on all knowledgebase functions
---    (anon previously inherited it); index DDL RPCs restricted to service_role.
+-- 4. Security hardening:
+--    - can_read/write_document_row trust Postgres role/session_user, not forgeable
+--      request.jwt.claim.role GUC.
+--    - p_allowed_categories strictly narrows categories in RLS/Admin/Token modes.
+--    - get_navigation_facets filters by tenant_id (with legacy owner_id fallback).
+--    - Revoke default PUBLIC/anon EXECUTE on all knowledgebase functions (0 anon RPCs);
+--      index DDL RPCs restricted to service_role.
 -- ============================================================================
 
 SET search_path = pg_catalog, public, extensions, knowledgebase;
@@ -17,6 +22,202 @@ BEGIN
         ALTER INDEX knowledgebase.idx_kb_chunks_fts SET (fastupdate = off);
         PERFORM gin_clean_pending_list('knowledgebase.idx_kb_chunks_fts'::regclass);
     END IF;
+END;
+$$;
+
+-- Helper Functions for Fine-Grained Access & Multitenancy Integration
+CREATE OR REPLACE FUNCTION knowledgebase.can_read_document_row(
+    p_tenant_id UUID,
+    p_scope_id UUID,
+    p_owner_id UUID,
+    p_top_level_category TEXT,
+    p_doc_id UUID DEFAULT NULL
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_role TEXT;
+    v_user_id UUID;
+    v_scope_ids UUID[];
+    v_has_access BOOLEAN;
+BEGIN
+    v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+    IF v_role IN ('postgres', 'supabase_admin', 'service_role') THEN
+        RETURN TRUE;
+    END IF;
+
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RETURN FALSE;
+    END IF;
+
+    v_scope_ids := CASE WHEN p_scope_id IS NULL THEN NULL ELSE ARRAY[p_scope_id] END;
+
+    -- System Category Isolation:
+    -- System documents are restricted to service_role, explicit system claim, or RBAC permission.
+    IF p_top_level_category = 'system' THEN
+        IF (auth.jwt() -> 'app_metadata' ->> 'is_system_agent')::boolean IS TRUE THEN
+            RETURN TRUE;
+        END IF;
+        IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL AND p_tenant_id IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.has_access($1, $2, $3, ''own'')'
+                INTO v_has_access
+                USING p_tenant_id, 'knowledgebase.system.read', v_scope_ids;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        END IF;
+        RETURN FALSE;
+    END IF;
+
+    -- Global Scope (tenant_id IS NULL):
+    IF p_tenant_id IS NULL THEN
+        -- Scoped global/platform documents (e.g. licensed catalog templates) may delegate
+        -- entitlement checks to an optional application-owned api.can_read_global_scope(uuid).
+        IF p_scope_id IS NOT NULL AND to_regprocedure('api.can_read_global_scope(uuid)') IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.can_read_global_scope($1)'
+                INTO v_has_access
+                USING p_scope_id;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        END IF;
+
+        RETURN (
+            p_owner_id IS NULL
+            OR p_owner_id = v_user_id
+            OR (p_doc_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM knowledgebase.document_owners do2
+                WHERE do2.document_id = p_doc_id AND do2.owner_id = v_user_id
+            ))
+        );
+    END IF;
+
+    -- Tenant Scope with supabase-multitenancy (strictly fail-closed on error):
+    -- Project/Scope document access: all readers and editors assigned to a scope share the corpus.
+    IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL THEN
+        BEGIN
+            EXECUTE 'SELECT api.has_access($1, ''knowledgebase.read'', $2, ''own'') OR api.has_access($1, ''documents.read'', $2, ''own'')'
+            INTO v_has_access
+            USING p_tenant_id, v_scope_ids;
+            RETURN COALESCE(v_has_access, FALSE);
+        EXCEPTION WHEN OTHERS THEN
+            RETURN FALSE;
+        END;
+    ELSIF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL THEN
+        BEGIN
+            EXECUTE 'SELECT api.access_level($1, ''knowledgebase.read'', $2) IN (''own'', ''all'') OR api.access_level($1, ''documents.read'', $2) IN (''own'', ''all'')'
+            INTO v_has_access
+            USING p_tenant_id, v_scope_ids;
+            RETURN COALESCE(v_has_access, FALSE);
+        EXCEPTION WHEN OTHERS THEN
+            RETURN FALSE;
+        END;
+    END IF;
+
+    -- Fallback when supabase-multitenancy is not installed
+    RETURN (
+        p_owner_id IS NULL
+        OR p_owner_id = v_user_id
+        OR (p_doc_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM knowledgebase.document_owners do2
+            WHERE do2.document_id = p_doc_id AND do2.owner_id = v_user_id
+        ))
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION knowledgebase.can_write_document_row(
+    p_tenant_id UUID,
+    p_scope_id UUID,
+    p_owner_id UUID,
+    p_top_level_category TEXT,
+    p_doc_id UUID DEFAULT NULL
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_role TEXT;
+    v_user_id UUID;
+    v_scope_ids UUID[];
+    v_has_access BOOLEAN;
+BEGIN
+    v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+    IF v_role IN ('postgres', 'supabase_admin', 'service_role') THEN
+        RETURN TRUE;
+    END IF;
+
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Regular users cannot modify system category documents
+    IF p_top_level_category = 'system' THEN
+        RETURN FALSE;
+    END IF;
+
+    v_scope_ids := CASE WHEN p_scope_id IS NULL THEN NULL ELSE ARRAY[p_scope_id] END;
+
+    -- Tenant Scope with supabase-multitenancy (strictly fail-closed on error):
+    -- Project/Scope document access: editors in the same scope share corpus write access.
+    IF p_tenant_id IS NOT NULL THEN
+        IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.has_access($1, ''knowledgebase.ingest'', $2, ''own'') OR api.has_access($1, ''documents.write'', $2, ''own'')'
+                INTO v_has_access
+                USING p_tenant_id, v_scope_ids;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        ELSIF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.access_level($1, ''knowledgebase.ingest'', $2) IN (''own'', ''all'') OR api.access_level($1, ''documents.write'', $2) IN (''own'', ''all'')'
+                INTO v_has_access
+                USING p_tenant_id, v_scope_ids;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        END IF;
+
+        -- Fallback when supabase-multitenancy is not installed
+        RETURN (
+            p_owner_id = v_user_id
+            OR (p_doc_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM knowledgebase.document_owners do2
+                WHERE do2.document_id = p_doc_id AND do2.owner_id = v_user_id
+            ))
+        );
+    END IF;
+
+    -- Global Scope (tenant_id IS NULL):
+    -- In multitenant environments, global documents are read-only for regular users.
+    IF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL
+       OR to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL THEN
+        RETURN FALSE;
+    END IF;
+
+    RETURN (
+        p_owner_id = v_user_id
+        OR (p_doc_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM knowledgebase.document_owners do2
+            WHERE do2.document_id = p_doc_id AND do2.owner_id = v_user_id
+        ))
+    );
 END;
 $$;
 
@@ -321,9 +522,13 @@ BEGIN
              AND ag.owner_id IS NOT DISTINCT FROM d.owner_id
              AND ag.top_level_category IS NOT DISTINCT FROM d.top_level_category
             WHERE (
-                ($10 IS NOT NULL AND ($11 IS NULL OR d.top_level_category = ANY($11)))
-                OR ($12 AND (($13 IS NOT NULL AND d.top_level_category = ANY($13)) OR d.top_level_category IS DISTINCT FROM 'system'))
-                OR ($10 IS NULL AND NOT $12 AND (($13 IS NOT NULL AND d.top_level_category = ANY($13)) OR d.top_level_category IS DISTINCT FROM 'system'))
+                ($10 IS NOT NULL
+                    AND ($11 IS NULL OR d.top_level_category = ANY($11))
+                    AND ($13 IS NULL OR d.top_level_category = ANY($13)))
+                OR ($10 IS NULL AND (
+                    ($13 IS NOT NULL AND d.top_level_category = ANY($13))
+                    OR ($13 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
+                ))
             )
             AND (
                 ($10 IS NULL AND NOT $12 AND (
@@ -668,6 +873,80 @@ BEGIN
 END;
 $$;
 
+-- ============================================================================
+-- 4. Navigation Facets RPC — token OR RLS
+-- ============================================================================
+CREATE OR REPLACE FUNCTION knowledgebase.get_navigation_facets(
+    p_kb_token TEXT,
+    p_facet_type TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    facet_id UUID,
+    facet_type TEXT,
+    facet_key TEXT,
+    label TEXT,
+    parent_facet_id UUID,
+    sort_order INT,
+    document_count BIGINT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_token_id UUID;
+    v_tenant_id UUID;
+BEGIN
+    v_token_id := knowledgebase.assert_retrieval_access(p_kb_token);
+    IF v_token_id IS NOT NULL THEN
+        SELECT tenant_id INTO v_tenant_id FROM knowledgebase.access_tokens WHERE id = v_token_id;
+    END IF;
+    RETURN QUERY
+    SELECT
+        f.id,
+        f.facet_type,
+        f.facet_key,
+        f.label,
+        f.parent_facet_id,
+        f.sort_order,
+        COUNT(d.id) AS document_count
+    FROM knowledgebase.facets f
+    LEFT JOIN knowledgebase.document_facets df ON df.facet_id = f.id
+    LEFT JOIN knowledgebase.documents d
+      ON d.id = df.document_id
+     AND (v_tenant_id IS NULL OR d.tenant_id = v_tenant_id OR (d.tenant_id IS NULL AND d.owner_id = v_tenant_id))
+    WHERE (p_facet_type IS NULL OR f.facet_type = p_facet_type)
+    GROUP BY f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order
+    ORDER BY f.facet_type ASC, f.sort_order ASC, f.label ASC;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION knowledgebase.get_navigation_facets_rls(
+    p_facet_type TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    facet_id UUID,
+    facet_type TEXT,
+    facet_key TEXT,
+    label TEXT,
+    parent_facet_id UUID,
+    sort_order INT,
+    document_count BIGINT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    RETURN QUERY
+    SELECT f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order, COUNT(df.document_id)
+    FROM knowledgebase.facets f LEFT JOIN knowledgebase.document_facets df ON df.facet_id = f.id
+    WHERE p_facet_type IS NULL OR f.facet_type = p_facet_type
+    GROUP BY f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order
+    ORDER BY f.facet_type ASC, f.sort_order ASC, f.label ASC;
+END;
+$$;
+
 -- Grants
 REVOKE ALL ON FUNCTION knowledgebase.hash_access_token(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION knowledgebase.assert_retrieval_access(TEXT) FROM PUBLIC;
@@ -695,4 +974,3 @@ REVOKE ALL ON FUNCTION knowledgebase._search_chunks_rls_exec(
 GRANT EXECUTE ON FUNCTION knowledgebase._search_chunks_rls_exec(
     TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
 ) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION knowledgebase.get_navigation_facets_rls(TEXT) TO anon;

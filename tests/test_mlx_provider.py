@@ -60,6 +60,34 @@ class TestMlxQwenEmbeddingProvider(unittest.TestCase):
         norm2 = float(mx.linalg.norm(vec2))
         self.assertAlmostEqual(norm2, 1.0, places=3)
 
+    def test_last_token_pooling_selects_final_non_pad_token(self):
+        provider = MlxQwenEmbeddingProvider(lazy_load=True, dtype="float32", pooling="last_token")
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.encode.side_effect = lambda t: [10, 20] if t == "short" else [10, 20, 30, 40]
+        mock_tokenizer.pad_token_id = 0
+        mock_tokenizer.eos_token_id = 99
+
+        class PositionEncodedModel:
+            def __call__(self, tokens_mx):
+                # Output unique vectors per position so last-token vs mean pooling differs clearly
+                b, s = tokens_mx.shape
+                arr = mx.zeros((b, s, 4), dtype=mx.float32)
+                vals = []
+                for bi in range(b):
+                    row = []
+                    for si in range(s):
+                        row.append([float(si + 1), 0.0, 0.0, 1.0 if si == 2 else 0.0])
+                    vals.append(row)
+                return mx.array(vals, dtype=mx.float32)
+
+        provider._tokenizer = mock_tokenizer
+        provider._model = PositionEncodedModel()
+        embs = provider.embed_texts(["short", "longer"])
+        # "short" gets [10, 20, 99] -> last non-pad index is 2 -> raw vector [3, 0, 0, 1] -> dim 3 > 0
+        self.assertGreater(embs[0][3], 0.25)
+        # "longer" gets [10, 20, 30, 40, 99] -> last non-pad index is 4 -> raw vector [5, 0, 0, 0] -> dim 3 == 0
+        self.assertAlmostEqual(embs[1][3], 0.0, places=5)
+
     def test_embed_query(self):
         provider = MlxQwenEmbeddingProvider(lazy_load=True, use_bf16=True)
         provider.embed_texts = MagicMock(return_value=[[0.1] * 8])

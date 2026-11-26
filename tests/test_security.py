@@ -158,6 +158,34 @@ class TestSecurity(unittest.TestCase):
         for sql in (functions_sql, perf_mig):
             self.assertIn("top_candidates AS", sql)
 
+    def test_hnsw_cast_dispatch_multilingual_fts_and_word_boundary_chunker(self):
+        from supabase_easy_rag.ingestion.chunker import chunk_text
+
+        root = Path(__file__).parents[1]
+        schema_sql = (root / "sql" / "01_schema.sql").read_text(encoding="utf-8")
+        functions_sql = (root / "sql" / "02_functions.sql").read_text(encoding="utf-8")
+        dispatch_mig = (
+            root / "supabase" / "migrations" / "20261126000007_hnsw_cast_dispatch_and_multilingual_fts.sql"
+        ).read_text(encoding="utf-8")
+
+        for sql in (schema_sql, dispatch_mig):
+            self.assertIn("to_tsvector('russian'::regconfig", sql)
+        for sql in (functions_sql, dispatch_mig):
+            self.assertIn("knowledgebase.build_fts_queries", sql)
+            self.assertIn("authorized_docs AS MATERIALIZED", sql)
+            self.assertIn("(c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))", sql)
+
+        # Verify chunker never starts a chunk mid-word when overlapping
+        text = " ".join(f"word{i:03d}_payload" for i in range(60))
+        chunks = chunk_text(text, chunk_size=120, chunk_overlap=35)
+        self.assertGreater(len(chunks), 2)
+        for ch in chunks[1:]:
+            first_token = ch.content.split()[0]
+            self.assertTrue(
+                first_token.startswith("word"),
+                f"Chunk started mid-word: {first_token!r} in {ch.content[:40]!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

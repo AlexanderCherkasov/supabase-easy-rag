@@ -10,6 +10,7 @@ from supabase_easy_rag.providers.base import BaseEmbeddingProvider
 logger = logging.getLogger(__name__)
 
 MlxDType = Literal["bfloat16", "float16", "float32"]
+MlxPooling = Literal["last_token", "mean"]
 
 
 class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
@@ -18,6 +19,7 @@ class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
     Features:
     - Apple Silicon Metal acceleration via MLX
     - BF16 precision (mx.bfloat16) or INT8 quantization (bits=8) for memory efficiency & performance
+    - Last-token pooling (official Qwen3-Embedding architecture) with optional mean pooling
     - Dynamic batching (16–32 items) based on sequence count/lengths
     - L2 normalization for cosine similarity search
     - Lazy model loading so initialization is lightweight
@@ -33,6 +35,7 @@ class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
         max_length: int = 8192,
         dtype: MlxDType = "bfloat16",
         quantization: int | None = 8,
+        pooling: MlxPooling = "last_token",
         lazy_load: bool = True,
         default_instruction: str | None = None,
         use_bf16: bool | None = None,
@@ -43,6 +46,7 @@ class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
         self.min_batch_size = min_batch_size
         self.max_batch_size = max_batch_size
         self.max_length = max_length
+        self.pooling = pooling
 
         # Handle backwards-compatible aliases
         if use_bf16 is False and dtype == "bfloat16":
@@ -183,24 +187,37 @@ class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
         }
         compute_dtype = dtype_map.get(self.dtype, mx.bfloat16)
 
+        eos_id = getattr(self._tokenizer, "eos_token_id", None)
+        use_eos = isinstance(eos_id, int)
+
         encoded_tokens = []
         for t in batch_texts:
             try:
-                tokens = self._tokenizer.encode(t, truncation=True, max_length=self.max_length)
+                tokens = list(self._tokenizer.encode(t, truncation=True, max_length=self.max_length))
             except TypeError:
-                tokens = self._tokenizer.encode(t)[: self.max_length]
+                tokens = list(self._tokenizer.encode(t)[: self.max_length])
+            if self.pooling == "last_token" and use_eos and (not tokens or tokens[-1] != eos_id):
+                if len(tokens) >= self.max_length:
+                    tokens = tokens[: self.max_length - 1] + [eos_id]
+                else:
+                    tokens = tokens + [eos_id]
+            if not tokens:
+                tokens = [eos_id if use_eos else 0]
             encoded_tokens.append(tokens)
 
         max_len = max((len(tok) for tok in encoded_tokens), default=0)
-        pad_id = getattr(self._tokenizer, "pad_token_id", 0) or 0
+        raw_pad = getattr(self._tokenizer, "pad_token_id", 0)
+        pad_id = raw_pad if isinstance(raw_pad, int) else 0
 
-        # Pad tokens to same length
+        # Pad tokens to same length (right-padding)
         padded = []
         masks = []
+        last_indices = []
         for tok in encoded_tokens:
             pad_len = max_len - len(tok)
             padded.append(tok + [pad_id] * pad_len)
             masks.append([1.0] * len(tok) + [0.0] * pad_len)
+            last_indices.append(len(tok) - 1)
 
         tokens_mx = mx.array(padded, dtype=mx.int32)
         mask_mx = mx.array(masks, dtype=compute_dtype)
@@ -217,11 +234,16 @@ class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
         if hidden_states.dtype != compute_dtype:
             hidden_states = hidden_states.astype(compute_dtype)
 
-        # Masked mean pooling
-        expanded_mask = mask_mx[:, :, None]
-        sum_embeddings = mx.sum(hidden_states * expanded_mask, axis=1)
-        sum_mask = mx.clip(mx.sum(expanded_mask, axis=1), a_min=1e-9, a_max=None)
-        pooled = sum_embeddings / sum_mask
+        if self.pooling == "last_token":
+            batch_indices = mx.arange(len(encoded_tokens), dtype=mx.int32)
+            last_idx_mx = mx.array(last_indices, dtype=mx.int32)
+            pooled = hidden_states[batch_indices, last_idx_mx]
+        else:
+            # Masked mean pooling
+            expanded_mask = mask_mx[:, :, None]
+            sum_embeddings = mx.sum(hidden_states * expanded_mask, axis=1)
+            sum_mask = mx.clip(mx.sum(expanded_mask, axis=1), a_min=1e-9, a_max=None)
+            pooled = sum_embeddings / sum_mask
 
         # L2 normalize
         norms = mx.linalg.norm(pooled, axis=-1, keepdims=True)

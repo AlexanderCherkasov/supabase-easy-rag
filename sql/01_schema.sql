@@ -180,6 +180,15 @@ BEGIN
         setweight(to_tsvector(v_regconfig, COALESCE(v_sec_heading, '')), 'B') ||
         setweight(to_tsvector(v_regconfig, COALESCE(NEW.content, '')), 'D');
 
+    -- Bilingual Cyrillic support: automatically index Russian stems alongside primary config
+    IF v_regconfig <> 'russian'::regconfig
+       AND (COALESCE(v_doc_title, '') || ' ' || COALESCE(v_sec_heading, '') || ' ' || COALESCE(NEW.content, '')) ~ '[А-Яа-яЁё]' THEN
+        NEW.search_vector := NEW.search_vector ||
+            setweight(to_tsvector('russian'::regconfig, COALESCE(v_doc_title, '')), 'A') ||
+            setweight(to_tsvector('russian'::regconfig, COALESCE(v_sec_heading, '')), 'B') ||
+            setweight(to_tsvector('russian'::regconfig, COALESCE(NEW.content, '')), 'D');
+    END IF;
+
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;

@@ -238,8 +238,9 @@ BEGIN
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION knowledgebase.ensure_vector_index(INT, UUID, INT, INT) TO service_role, authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.drop_vector_index(INT, UUID) TO service_role, authenticated;
+-- Index DDL is an admin operation: service_role only (final grants re-assert this below).
+GRANT EXECUTE ON FUNCTION knowledgebase.ensure_vector_index(INT, UUID, INT, INT) TO service_role;
+GRANT EXECUTE ON FUNCTION knowledgebase.drop_vector_index(INT, UUID) TO service_role;
 GRANT EXECUTE ON FUNCTION knowledgebase.list_vector_indexes(UUID) TO service_role, authenticated, anon;
 
 
@@ -659,9 +660,74 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION knowledgebase._search_chunks_hybrid_core(
-    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, UUID, UUID, TEXT[], BOOLEAN
-) FROM PUBLIC, anon, authenticated;
+-- Hardened RLS-enforced executor: always checks auth.uid() and locks p_is_rls = TRUE
+CREATE OR REPLACE FUNCTION knowledgebase._search_chunks_rls_exec(
+    p_query TEXT,
+    p_query_embedding VECTOR,
+    p_match_count INT,
+    p_facet_keys TEXT[],
+    p_candidate_count INT,
+    p_rrf_k INT,
+    p_vector_weight DOUBLE PRECISION,
+    p_text_weight DOUBLE PRECISION,
+    p_fts_config TEXT,
+    p_min_vector_similarity DOUBLE PRECISION,
+    p_ef_search INT,
+    p_tenant_id UUID,
+    p_scope_id UUID,
+    p_include_global BOOLEAN,
+    p_allowed_categories TEXT[],
+    p_model_name TEXT
+)
+RETURNS TABLE (
+    chunk_id UUID,
+    document_id UUID,
+    document_title TEXT,
+    section_title TEXT,
+    chunk_text TEXT,
+    facet_path TEXT,
+    metadata JSONB,
+    vector_score DOUBLE PRECISION,
+    text_score REAL,
+    hybrid_score DOUBLE PRECISION,
+    vector_rank INT,
+    text_rank INT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    IF auth.uid() IS NULL THEN
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    SELECT *
+    FROM knowledgebase._search_chunks_hybrid_core(
+        p_query => p_query,
+        p_query_embedding => p_query_embedding,
+        p_match_count => p_match_count,
+        p_facet_keys => p_facet_keys,
+        p_candidate_count => p_candidate_count,
+        p_rrf_k => p_rrf_k,
+        p_vector_weight => p_vector_weight,
+        p_text_weight => p_text_weight,
+        p_fts_config => p_fts_config,
+        p_min_vector_similarity => p_min_vector_similarity,
+        p_ef_search => p_ef_search,
+        p_tenant_id => p_tenant_id,
+        p_scope_id => p_scope_id,
+        p_include_global => p_include_global,
+        p_allowed_categories => p_allowed_categories,
+        p_model_name => p_model_name,
+        p_token_id => NULL,
+        p_token_tenant_id => NULL,
+        p_token_categories => NULL,
+        p_is_rls => TRUE
+    );
+END;
+$$;
 
 CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_hybrid(
     p_kb_token TEXT,
@@ -747,10 +813,10 @@ BEGIN
 END;
 $$;
 
--- 3.4 Hybrid Search RLS-only RPC (SECURITY DEFINER fail-closed wrapper over _search_chunks_hybrid_core)
--- Running as SECURITY DEFINER with explicit auth.uid() + cached rls_acl_groups unblocks
--- PostgreSQL GIN Bitmap Index Scans (tsvector @@ tsquery is non-leakproof under table RLS barriers)
--- while enforcing the exact same document-level access policies (and preserving postgres/service_role bypass).
+-- 3.4 Hybrid Search RLS-only RPC (SECURITY INVOKER gate -> SECURITY DEFINER executor)
+-- Evaluating current_user in SECURITY INVOKER prevents role spoofing and stops
+-- anon / unauthenticated callers fail-closed, while _search_chunks_rls_exec runs
+-- SECURITY DEFINER with cached rls_acl_groups to unblock GIN Bitmap Index Scans.
 CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_hybrid_rls(
     p_query TEXT,
     p_query_embedding VECTOR,
@@ -784,54 +850,56 @@ RETURNS TABLE (
     text_rank INT
 )
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
-DECLARE
-    v_is_admin BOOLEAN;
-    v_is_rls BOOLEAN;
 BEGIN
     IF p_query_embedding IS NULL AND (p_query IS NULL OR btrim(p_query) = '') THEN
         RAISE EXCEPTION 'Query text or query embedding is required';
     END IF;
 
-    v_is_rls := (auth.uid() IS NOT NULL);
-    v_is_admin := (
-        NOT v_is_rls AND (
-            current_user IN ('postgres', 'supabase_admin', 'service_role')
-            OR COALESCE(current_setting('request.jwt.claim.role', true), '') = 'service_role'
-        )
-    );
-
-    -- Fail-closed: unauthenticated / anon callers see zero rows (mirrors table RLS)
-    IF auth.uid() IS NULL AND NOT v_is_admin THEN
+    IF auth.uid() IS NOT NULL THEN
+        RETURN QUERY
+        SELECT *
+        FROM knowledgebase._search_chunks_rls_exec(
+            p_query, p_query_embedding, p_match_count, p_facet_keys, p_candidate_count,
+            p_rrf_k, p_vector_weight, p_text_weight, p_fts_config, p_min_vector_similarity,
+            p_ef_search, p_tenant_id, p_scope_id, p_include_global, p_allowed_categories, p_model_name
+        );
         RETURN;
     END IF;
 
-    RETURN QUERY
-    SELECT *
-    FROM knowledgebase._search_chunks_hybrid_core(
-        p_query => p_query,
-        p_query_embedding => p_query_embedding,
-        p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
-        p_candidate_count => p_candidate_count,
-        p_rrf_k => p_rrf_k,
-        p_vector_weight => p_vector_weight,
-        p_text_weight => p_text_weight,
-        p_fts_config => p_fts_config,
-        p_min_vector_similarity => p_min_vector_similarity,
-        p_ef_search => p_ef_search,
-        p_tenant_id => p_tenant_id,
-        p_scope_id => p_scope_id,
-        p_include_global => p_include_global,
-        p_allowed_categories => p_allowed_categories,
-        p_model_name => p_model_name,
-        p_token_id => NULL,
-        p_token_tenant_id => NULL,
-        p_token_categories => NULL,
-        p_is_rls => v_is_rls
-    );
+    -- Only true privileged Postgres roles (unforgeable current_user in SECURITY INVOKER)
+    -- can bypass RLS when auth.uid() IS NULL; anon and tokenless authenticated get 0 rows.
+    IF current_user IN ('postgres', 'supabase_admin', 'service_role') THEN
+        RETURN QUERY
+        SELECT *
+        FROM knowledgebase._search_chunks_hybrid_core(
+            p_query => p_query,
+            p_query_embedding => p_query_embedding,
+            p_match_count => p_match_count,
+            p_facet_keys => p_facet_keys,
+            p_candidate_count => p_candidate_count,
+            p_rrf_k => p_rrf_k,
+            p_vector_weight => p_vector_weight,
+            p_text_weight => p_text_weight,
+            p_fts_config => p_fts_config,
+            p_min_vector_similarity => p_min_vector_similarity,
+            p_ef_search => p_ef_search,
+            p_tenant_id => p_tenant_id,
+            p_scope_id => p_scope_id,
+            p_include_global => p_include_global,
+            p_allowed_categories => p_allowed_categories,
+            p_model_name => p_model_name,
+            p_token_id => NULL,
+            p_token_tenant_id => NULL,
+            p_token_categories => NULL,
+            p_is_rls => FALSE
+        );
+        RETURN;
+    END IF;
+
+    RETURN;
 END;
 $$;
 
@@ -1122,6 +1190,23 @@ GRANT EXECUTE ON FUNCTION knowledgebase.hash_access_token(TEXT) TO service_role;
 GRANT EXECUTE ON FUNCTION knowledgebase.assert_retrieval_access(TEXT) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION knowledgebase.is_rls_authenticated() TO authenticated, service_role;
 
+-- PostgreSQL grants EXECUTE to PUBLIC by default; revoking only from anon is a no-op
+-- because anon inherits PUBLIC. Revoke from PUBLIC first, then grant explicitly.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase FROM PUBLIC, anon;
+ALTER DEFAULT PRIVILEGES IN SCHEMA knowledgebase REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase TO authenticated, service_role;
-REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase FROM anon;
+REVOKE EXECUTE ON FUNCTION knowledgebase.ensure_vector_index(INT, UUID, INT, INT) FROM authenticated;
+REVOKE EXECUTE ON FUNCTION knowledgebase.drop_vector_index(INT, UUID) FROM authenticated;
+REVOKE ALL ON FUNCTION knowledgebase._search_chunks_hybrid_core(
+    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, UUID, UUID, TEXT[], BOOLEAN
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase._search_chunks_hybrid_core(
+    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, UUID, UUID, TEXT[], BOOLEAN
+) TO service_role;
+REVOKE ALL ON FUNCTION knowledgebase._search_chunks_rls_exec(
+    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
+) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION knowledgebase._search_chunks_rls_exec(
+    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
+) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION knowledgebase.get_navigation_facets_rls(TEXT) TO anon;

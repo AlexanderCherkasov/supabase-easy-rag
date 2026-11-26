@@ -182,7 +182,16 @@ class TestSecurity(unittest.TestCase):
         self.assertIn("fastupdate = off", gin_mig)
         for sql in (functions_sql, gin_mig):
             self.assertIn("rls_acl_groups AS MATERIALIZED", sql)
-            self.assertIn("IF auth.uid() IS NULL AND NOT v_is_admin THEN", sql)
+            self.assertIn("_search_chunks_rls_exec", sql)
+            self.assertIn("current_user IN ('postgres', 'supabase_admin', 'service_role')", sql)
+            self.assertIn("REVOKE ALL ON FUNCTION knowledgebase._search_chunks_hybrid_core", sql)
+            self.assertNotIn("COALESCE(current_setting('request.jwt.claim.role', true), '') = 'service_role'", sql)
+
+        # PUBLIC holds EXECUTE by default: anon must be locked out via PUBLIC, and index DDL is admin-only
+        for sql in (functions_sql, gin_mig):
+            self.assertIn("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase FROM PUBLIC, anon;", sql)
+            self.assertIn("REVOKE EXECUTE ON FUNCTION knowledgebase.drop_vector_index(INT, UUID) FROM authenticated;", sql)
+        self.assertNotIn("drop_vector_index(INT, UUID) TO service_role, authenticated", functions_sql)
 
         # Verify chunker never starts a chunk mid-word when overlapping
         text = " ".join(f"word{i:03d}_payload" for i in range(60))

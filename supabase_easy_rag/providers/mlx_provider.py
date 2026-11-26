@@ -25,6 +25,10 @@ class MlxQwenEmbeddingProvider(BaseEmbeddingProvider):
     - Lazy model loading so initialization is lightweight
     """
 
+    # Apple Silicon MLX streams are bound to the thread where MLX initializes;
+    # run batches sequentially on the calling thread while MLX parallelizes on GPU.
+    supports_multithreading: bool = False
+
     def __init__(
         self,
         model_path_or_repo: str | Path = "Qwen/Qwen3-Embedding-0.6B",

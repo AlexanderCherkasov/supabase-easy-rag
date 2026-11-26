@@ -7,6 +7,10 @@ from collections.abc import Sequence
 class BaseEmbeddingProvider(ABC):
     """Abstract base class for embedding providers."""
 
+    #: Whether embed_texts() can safely run concurrently across worker threads.
+    #: Local GPU/accelerator providers (e.g., Apple Silicon MLX) should set False.
+    supports_multithreading: bool = True
+
     @abstractmethod
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         """Generate embedding vectors for a list of text strings."""

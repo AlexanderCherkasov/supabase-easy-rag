@@ -145,4 +145,49 @@ class TestMlxQwenEmbeddingProvider(unittest.TestCase):
         # Fixed batch size should override dynamic batch sizing
         self.assertEqual(p_fixed._calculate_dynamic_batch_size(["sample"] * 100), 20)
 
+    def test_mlx_disables_syncer_multithreading(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        from supabase_easy_rag.ingestion.syncer import DocumentSyncer
+
+        provider = MlxQwenEmbeddingProvider(lazy_load=True)
+        self.assertFalse(provider.supports_multithreading)
+
+        caller_tid = threading.get_ident()
+        observed_tids: list[int] = []
+
+        def fake_embed_texts(texts):
+            observed_tids.append(threading.get_ident())
+            return [[0.1] * 4 for _ in texts]
+
+        provider.embed_texts = fake_embed_texts  # type: ignore[method-assign]
+
+        # Minimal mock PostgREST client that returns empty existing docs and succeeds inserts
+        mock_client = MagicMock()
+        table = mock_client.schema.return_value.table.return_value
+        table.insert.return_value.execute.return_value.data = [{"id": "doc-1"}]
+        table.select.return_value.in_.return_value.execute.return_value.data = []
+        table.upsert.return_value.execute.return_value.data = [
+            {"id": f"doc-{i}", "document_key": f"d{i}.md"} for i in range(4)
+        ]
+        table.delete.return_value.in_.return_value.execute.return_value.data = []
+        table.update.return_value.eq.return_value.execute.return_value.data = []
+
+        syncer = DocumentSyncer(mock_client, provider)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for i in range(4):
+                (root / f"d{i}.md").write_text(f"# Doc {i}\n\nHello world content {i}.", encoding="utf-8")
+
+            res = syncer.sync_directory(root, batch_size=1, max_workers=4)
+
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["files_seen"], 4)
+        self.assertTrue(observed_tids)
+        self.assertTrue(all(tid == caller_tid for tid in observed_tids))
+
+
 

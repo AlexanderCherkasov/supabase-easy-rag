@@ -176,10 +176,13 @@ class DocumentSyncer:
 
             files_changed = len(changed_docs)
 
-            # 5. Process changed documents in parallel batches
+            # 5. Process changed documents in parallel batches (or inline if provider is not thread-safe)
             batches = [changed_docs[i : i + batch_size] for i in range(0, len(changed_docs), batch_size)]
+            effective_workers = (
+                1 if not getattr(self.provider, "supports_multithreading", True) else max_workers
+            )
 
-            if max_workers > 1 and len(batches) > 1:
+            if effective_workers > 1 and len(batches) > 1:
                 from concurrent.futures import ThreadPoolExecutor, as_completed
 
                 def _worker_task(batch_docs: list[ParsedDocument]) -> None:
@@ -195,7 +198,7 @@ class DocumentSyncer:
                         scope_id=scope_id,
                     )
 
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                with ThreadPoolExecutor(max_workers=effective_workers) as executor:
                     futures = [executor.submit(_worker_task, b) for b in batches]
                     for f in as_completed(futures):
                         f.result()

@@ -97,6 +97,98 @@ class TestMultitenancyScopedIngestion(unittest.TestCase):
         self.assertIsNone(custom_user_client.scope_id)
         self.assertFalse(custom_user_client.include_global)
 
+    def test_schema_and_migration_do_not_bind_tenant_id_to_auth_users_and_fail_closed(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        schema_sql = (repo_root / "sql" / "01_schema.sql").read_text(encoding="utf-8")
+        mig_sql = (
+            repo_root
+            / "supabase"
+            / "migrations"
+            / "20261126000006_fix_org_multitenancy_rls_and_fks.sql"
+        ).read_text(encoding="utf-8")
+
+        self.assertNotIn("tenant_id UUID REFERENCES auth.users(id)", schema_sql)
+        for sql in (schema_sql, mig_sql):
+            self.assertNotIn("api.has_permission", sql)
+            self.assertIn("to_regprocedure('api.has_access(uuid, text, uuid[], text)')", sql)
+            self.assertIn("to_regprocedure('api.access_level(uuid, text, uuid[])')", sql)
+            self.assertIn("to_regprocedure('api.can_read_global_scope(uuid)')", sql)
+            self.assertNotIn("EXCEPTION WHEN OTHERS THEN\n                NULL;", sql)
+            self.assertNotIn("EXCEPTION WHEN OTHERS THEN\n            NULL;", sql)
+
+    def test_syncer_scopes_existing_lookup_and_uses_current_doc_chunk_count(self):
+        from supabase_easy_rag.core.models import ParsedDocument
+
+        mock_postgrest = MagicMock()
+        mock_table = MagicMock()
+        mock_postgrest.schema.return_value.table.return_value = mock_table
+
+        mock_provider = MagicMock()
+        mock_provider.embed_texts.return_value = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
+
+        syncer = DocumentSyncer(
+            postgrest_client=mock_postgrest,
+            embedding_provider=mock_provider,
+        )
+
+        # Existing doc lookup returns doc_a with old checksum
+        select_query = mock_table.select.return_value
+        in_query = select_query.in_.return_value
+        eq_tenant = in_query.eq.return_value
+        eq_scope = eq_tenant.eq.return_value
+        eq_scope.execute.return_value.data = [
+            {"id": "doc-a-id", "document_key": "doc_a", "checksum": "old-hash"}
+        ]
+        mock_table.insert.return_value.execute.return_value.data = [{"id": "run-1"}]
+        mock_table.upsert.return_value.execute.return_value.data = [{"id": "doc-b-id"}]
+
+        doc_a = ParsedDocument(
+            document_key="doc_a",
+            title="Doc A",
+            top_level_category="docs",
+            metadata={},
+            checksum="new-hash-a",
+            content="Short doc A",
+            sections=[],
+            facets=[],
+            facet_path=None,
+            token_count=5,
+            char_count=11,
+        )
+        doc_b = ParsedDocument(
+            document_key="doc_b",
+            title="Doc B",
+            top_level_category="docs",
+            metadata={},
+            checksum="new-hash-b",
+            content=("Paragraph B. " * 200),
+            sections=[],
+            facets=[],
+            facet_path=None,
+            token_count=400,
+            char_count=2600,
+        )
+
+        with patch("pathlib.Path.rglob", return_value=[Path("/fake/a.md"), Path("/fake/b.md")]), \
+             patch("pathlib.Path.is_file", return_value=True), \
+             patch("supabase_easy_rag.ingestion.syncer.parse_markdown_document", side_effect=[doc_a, doc_b]):
+            res = syncer.sync_directory(
+                source_root=Path("/fake"),
+                owner_id=self.user_id,
+                tenant_id=self.tenant_id,
+                scope_id=self.scope_id,
+                chunk_size=1500,
+                chunk_overlap=50,
+            )
+
+        self.assertEqual(res["status"], "completed")
+        # Verify existing doc query was scoped to tenant_id and scope_id
+        in_query.eq.assert_called_with("tenant_id", self.tenant_id)
+        eq_tenant.eq.assert_called_with("scope_id", self.scope_id)
+        # Verify orphan chunk cleanup for doc_a used doc_a's chunk count (1), NOT doc_b's chunk count (>1)
+        mock_table.delete.return_value.eq.assert_called_with("document_id", "doc-a-id")
+        mock_table.delete.return_value.eq.return_value.gte.assert_called_with("chunk_index", 1)
+
 
 if __name__ == "__main__":
     unittest.main()

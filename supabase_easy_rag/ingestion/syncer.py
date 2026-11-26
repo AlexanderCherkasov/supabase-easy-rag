@@ -141,17 +141,24 @@ class DocumentSyncer:
             ]
             doc_keys = [doc.document_key for doc in parsed_docs]
 
-            # 3. Check existing document checksums
+            # 3. Check existing document checksums scoped to tenant/scope
             existing_map: dict[str, dict[str, Any]] = {}
             for start in range(0, len(doc_keys), SELECT_BATCH_SIZE):
                 chunk = doc_keys[start : start + SELECT_BATCH_SIZE]
-                resp = run_with_retry(
-                    "fetch_existing_docs",
-                    lambda: self._table("documents")
-                    .select("id,document_key,checksum")
-                    .in_("document_key", chunk)
-                    .execute(),
-                )
+
+                def _fetch_existing(keys_batch: list[str] = chunk):
+                    query = (
+                        self._table("documents")
+                        .select("id,document_key,checksum")
+                        .in_("document_key", keys_batch)
+                    )
+                    if tenant_id is not None:
+                        query = query.eq("tenant_id", tenant_id)
+                    if scope_id is not None:
+                        query = query.eq("scope_id", scope_id)
+                    return query.execute()
+
+                resp = run_with_retry("fetch_existing_docs", _fetch_existing)
                 for row in resp.data or []:
                     if isinstance(row, dict):
                         existing_map[row["document_key"]] = row
@@ -301,6 +308,7 @@ class DocumentSyncer:
                 doc_payload["tenant_id"] = tenant_id
             if scope_id is not None:
                 doc_payload["scope_id"] = scope_id
+            chunks = doc_chunks[doc.document_key]
             if doc.document_key in existing_map:
                 doc_id = existing_map[doc.document_key]["id"]
                 run_with_retry(
@@ -310,7 +318,7 @@ class DocumentSyncer:
                 # Clean up any orphaned chunks from previous runs with different chunk sizes
                 run_with_retry(
                     "clean_orphaned_chunks",
-                    lambda: self._table("chunks").delete().eq("document_id", doc_id).gte("chunk_index", len(chunks)).execute(),
+                    lambda d_id=doc_id, c_len=len(chunks): self._table("chunks").delete().eq("document_id", d_id).gte("chunk_index", c_len).execute(),  # type: ignore[misc]
                 )
             else:
                 resp = run_with_retry(
@@ -341,7 +349,6 @@ class DocumentSyncer:
                         section_id_map[sec.id] = row["id"]
 
             # Insert Chunks (bulk upsert to guarantee idempotency across parallel threads)
-            chunks = doc_chunks[doc.document_key]
             first_section_db_id = next(iter(section_id_map.values()), None)
             chunk_payloads = []
             for ch in chunks:

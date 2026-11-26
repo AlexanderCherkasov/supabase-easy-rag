@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS knowledgebase.document_sections (
 CREATE TABLE IF NOT EXISTS knowledgebase.chunks (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     document_id UUID NOT NULL REFERENCES knowledgebase.documents(id) ON DELETE CASCADE,
-    tenant_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    tenant_id UUID, -- Matches documents.tenant_id (organization/tenant UUID from supabase-multitenancy or user UUID)
     section_id UUID REFERENCES knowledgebase.document_sections(id) ON DELETE SET NULL,
     chunk_index INT NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
@@ -121,8 +121,8 @@ CREATE TABLE IF NOT EXISTS knowledgebase.access_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     token_name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
-    -- NULL is a global token; non-NULL restricts token RPCs to this owner's documents.
-    tenant_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    -- NULL is a global token; non-NULL restricts token RPCs to this tenant's documents.
+    tenant_id UUID,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     expires_at TIMESTAMPTZ,
     last_used_at TIMESTAMPTZ,
@@ -356,16 +356,16 @@ BEGIN
         IF (auth.jwt() -> 'app_metadata' ->> 'is_system_agent')::boolean IS TRUE THEN
             RETURN TRUE;
         END IF;
-        IF to_regproc('api.has_permission') IS NOT NULL AND v_doc.tenant_id IS NOT NULL THEN
+        IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL AND v_doc.tenant_id IS NOT NULL THEN
             BEGIN
-                EXECUTE 'SELECT api.has_permission($1, $2)'
+                EXECUTE 'SELECT api.has_access($1, $2, ARRAY[$3], ''own'')'
                 INTO v_has_access
-                USING v_doc.tenant_id, 'knowledgebase.system.read';
+                USING v_doc.tenant_id, 'knowledgebase.system.read', v_doc.scope_id;
                 IF v_has_access IS TRUE THEN
                     RETURN TRUE;
                 END IF;
             EXCEPTION WHEN OTHERS THEN
-                NULL;
+                RETURN FALSE;
             END;
         END IF;
         RETURN FALSE;
@@ -373,6 +373,19 @@ BEGIN
 
     -- Global Scope (tenant_id IS NULL):
     IF v_doc.tenant_id IS NULL THEN
+        -- Scoped global/platform documents (e.g. licensed catalog templates) may delegate
+        -- entitlement checks to an optional application-owned api.can_read_global_scope(uuid).
+        IF v_doc.scope_id IS NOT NULL AND to_regprocedure('api.can_read_global_scope(uuid)') IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.can_read_global_scope($1)'
+                INTO v_has_access
+                USING v_doc.scope_id;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        END IF;
+
         RETURN (
             v_doc.owner_id IS NULL
             OR v_doc.owner_id = v_user_id
@@ -383,8 +396,8 @@ BEGIN
         );
     END IF;
 
-    -- Tenant Scope with supabase-multitenancy:
-    IF to_regproc('api.access_level') IS NOT NULL THEN
+    -- Tenant Scope with supabase-multitenancy (fail-closed on error):
+    IF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL THEN
         BEGIN
             EXECUTE 'SELECT api.access_level($1, $2, ARRAY[$3])'
             INTO v_role
@@ -393,12 +406,19 @@ BEGIN
             IF v_role = 'all' THEN
                 RETURN TRUE;
             ELSIF v_role = 'own' THEN
-                RETURN (v_doc.owner_id = v_user_id);
+                RETURN (
+                    v_doc.owner_id = v_user_id
+                    OR v_doc.owner_id IS NULL
+                    OR EXISTS (
+                        SELECT 1 FROM knowledgebase.document_owners do2
+                        WHERE do2.document_id = v_doc.id AND do2.owner_id = v_user_id
+                    )
+                );
             ELSE
                 RETURN FALSE;
             END IF;
         EXCEPTION WHEN OTHERS THEN
-            NULL;
+            RETURN FALSE;
         END;
     END IF;
 
@@ -451,8 +471,8 @@ BEGIN
         RETURN FALSE;
     END IF;
 
-    -- Tenant Scope with supabase-multitenancy
-    IF to_regproc('api.access_level') IS NOT NULL THEN
+    -- Tenant Scope with supabase-multitenancy (fail-closed on error)
+    IF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL THEN
         BEGIN
             EXECUTE 'SELECT api.access_level($1, $2, ARRAY[$3])'
             INTO v_level
@@ -466,7 +486,7 @@ BEGIN
                 RETURN FALSE;
             END IF;
         EXCEPTION WHEN OTHERS THEN
-            NULL;
+            RETURN FALSE;
         END;
     END IF;
 
@@ -513,7 +533,7 @@ BEGIN
     END IF;
 
     IF p_tenant_id IS NOT NULL THEN
-        IF to_regproc('api.access_level') IS NOT NULL THEN
+        IF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL THEN
             BEGIN
                 EXECUTE 'SELECT api.access_level($1, $2, ARRAY[$3])'
                 INTO v_level
@@ -527,7 +547,7 @@ BEGIN
                     RETURN FALSE;
                 END IF;
             EXCEPTION WHEN OTHERS THEN
-                NULL;
+                RETURN FALSE;
             END;
         END IF;
         RETURN (p_owner_id = v_user_id OR p_owner_id IS NULL);

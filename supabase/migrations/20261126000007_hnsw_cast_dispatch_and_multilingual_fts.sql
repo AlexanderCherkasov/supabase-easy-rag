@@ -2,8 +2,8 @@
 -- Migration: 20261126000007_hnsw_cast_dispatch_and_multilingual_fts.sql
 -- 1. Bilingual Cyrillic + English stemming in chunks_search_vector_trigger().
 -- 2. knowledgebase.build_fts_queries() with strict-first AND + noise-filtered OR fallback.
--- 3. Exact partial expression HNSW index dispatch (vector_dims = literal + ::vector(N))
---    plus MATERIALIZED authorized_docs CTE across all vector/FTS/hybrid RPCs.
+-- 3. Exact partial expression HNSW index dispatch + MATERIALIZED authorized_docs CTE
+--    with unified search_chunks_hybrid* core and thin vector/FTS wrappers.
 -- ============================================================================
 
 SET search_path = pg_catalog, public, extensions, knowledgebase;
@@ -154,527 +154,6 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION knowledgebase.build_fts_queries(TEXT, TEXT) TO authenticated, service_role, anon;
-
--- 3.1 Vector Search RPC (Service Role / Token) — uses HNSW expression cast dispatch
-CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding(
-    p_kb_token TEXT,
-    p_query_embedding VECTOR,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
-    p_ef_search INT DEFAULT NULL,
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL,
-    p_model_name TEXT DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-DECLARE
-    v_token_id UUID;
-    v_tenant_id UUID;
-    v_token_meta JSONB;
-    v_token_categories TEXT[];
-    v_is_rls BOOLEAN;
-    v_query_dim INT;
-    v_limit INT;
-    v_sql TEXT;
-BEGIN
-    v_token_id := knowledgebase.assert_retrieval_access(p_kb_token);
-    v_is_rls := (v_token_id IS NULL AND knowledgebase.is_rls_authenticated());
-
-    IF v_token_id IS NOT NULL THEN
-        SELECT t.tenant_id, t.metadata INTO v_tenant_id, v_token_meta
-        FROM knowledgebase.access_tokens t WHERE t.id = v_token_id;
-
-        IF v_token_meta ? 'allowed_categories' THEN
-            SELECT ARRAY(SELECT jsonb_array_elements_text(v_token_meta -> 'allowed_categories'))
-            INTO v_token_categories;
-        END IF;
-    END IF;
-
-    IF p_query_embedding IS NULL THEN
-        RAISE EXCEPTION 'Query embedding is required';
-    END IF;
-
-    v_query_dim := vector_dims(p_query_embedding);
-    v_limit := GREATEST(COALESCE(p_match_count, 5), 1);
-
-    BEGIN
-        PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
-        PERFORM set_config('hnsw.ef_search', GREATEST(COALESCE(p_ef_search, v_limit * 10), 40)::text, true);
-    EXCEPTION WHEN OTHERS THEN
-        NULL;
-    END;
-
-    v_sql := format($q$
-        WITH authorized_docs AS MATERIALIZED (
-            SELECT d.id, d.title
-            FROM knowledgebase.documents d
-            WHERE (
-                ($5 IS NOT NULL AND ($6 IS NULL OR d.top_level_category = ANY($6)))
-                OR ($7 AND (($8 IS NOT NULL AND d.top_level_category = ANY($8)) OR d.top_level_category IS DISTINCT FROM 'system'))
-                OR ($5 IS NULL AND NOT $7)
-            )
-            AND (
-                ($5 IS NULL AND NOT $7)
-                OR ($5 IS NOT NULL AND (
-                    ($9 IS NULL AND ($10 IS NULL OR d.tenant_id = $10))
-                    OR ($9 IS NOT NULL AND d.tenant_id = $9)
-                ))
-                OR ($7 AND (
-                    ($12 AND d.tenant_id IS NULL AND knowledgebase.can_read_document_row(d.tenant_id, d.scope_id, d.owner_id, d.top_level_category, d.id))
-                    OR (d.tenant_id IS NOT NULL
-                        AND ($10 IS NULL OR d.tenant_id = $10)
-                        AND ($11 IS NULL OR d.scope_id = $11)
-                        AND knowledgebase.can_read_document_row(d.tenant_id, d.scope_id, d.owner_id, d.top_level_category, d.id)
-                    )
-                ))
-            )
-            AND (
-                $13 IS NULL
-                OR EXISTS (
-                    SELECT 1
-                    FROM knowledgebase.document_facets df
-                    JOIN knowledgebase.facets f ON f.id = df.facet_id
-                    WHERE df.document_id = d.id AND f.facet_key = ANY($13)
-                )
-            )
-        ),
-        candidates AS (
-            SELECT
-                c.id,
-                c.document_id,
-                c.section_id,
-                c.content,
-                c.metadata,
-                (1 - ((c.embedding::vector(%1$s)) <=> ($1::vector(%1$s)))) AS v_score,
-                ROW_NUMBER() OVER (ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))) AS v_rank
-            FROM knowledgebase.chunks c
-            WHERE c.embedding IS NOT NULL
-              AND vector_dims(c.embedding) = %1$s
-              AND c.document_id IN (SELECT id FROM authorized_docs)
-              AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
-              AND ($3 IS NULL OR (1 - ((c.embedding::vector(%1$s)) <=> ($1::vector(%1$s)))) >= $3)
-            ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))
-            LIMIT $4
-        )
-        SELECT
-            c.id AS chunk_id,
-            ad.id AS document_id,
-            ad.title AS document_title,
-            ds.heading AS section_title,
-            c.content AS chunk_text,
-            c.metadata ->> 'facet_path' AS facet_path,
-            c.metadata AS metadata,
-            c.v_score::DOUBLE PRECISION AS vector_score,
-            NULL::REAL AS text_score,
-            c.v_score::DOUBLE PRECISION AS hybrid_score,
-            c.v_rank::INT AS vector_rank,
-            NULL::INT AS text_rank
-        FROM candidates c
-        JOIN authorized_docs ad ON ad.id = c.document_id
-        LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-        ORDER BY c.v_score DESC, ad.title ASC
-    $q$, v_query_dim);
-
-    RETURN QUERY EXECUTE v_sql
-    USING p_query_embedding, p_model_name, p_min_vector_similarity, v_limit,
-          v_token_id, v_token_categories, v_is_rls, p_allowed_categories,
-          v_tenant_id, p_tenant_id, p_scope_id, p_include_global, p_facet_keys;
-END;
-$$;
-
--- 3.2 Vector Search RLS-only RPC (SECURITY INVOKER) — uses HNSW expression cast dispatch
-CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding_rls(
-    p_query_embedding VECTOR,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
-    p_ef_search INT DEFAULT NULL,
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL,
-    p_model_name TEXT DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-DECLARE
-    v_query_dim INT;
-    v_limit INT;
-    v_sql TEXT;
-BEGIN
-    IF p_query_embedding IS NULL THEN
-        RAISE EXCEPTION 'Query embedding is required';
-    END IF;
-
-    v_query_dim := vector_dims(p_query_embedding);
-    v_limit := GREATEST(COALESCE(p_match_count, 5), 1);
-
-    BEGIN
-        PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
-        PERFORM set_config('hnsw.ef_search', GREATEST(COALESCE(p_ef_search, v_limit * 10), 40)::text, true);
-    EXCEPTION WHEN OTHERS THEN
-        NULL;
-    END;
-
-    v_sql := format($q$
-        WITH authorized_docs AS MATERIALIZED (
-            SELECT d.id, d.title
-            FROM knowledgebase.documents d
-            WHERE (
-                ($5 IS NOT NULL AND d.top_level_category = ANY($5))
-                OR d.top_level_category IS DISTINCT FROM 'system'
-            )
-            AND (
-                ($8 AND d.tenant_id IS NULL)
-                OR (d.tenant_id IS NOT NULL
-                    AND ($6 IS NULL OR d.tenant_id = $6)
-                    AND ($7 IS NULL OR d.scope_id = $7)
-                )
-            )
-            AND (
-                $9 IS NULL
-                OR EXISTS (
-                    SELECT 1 FROM knowledgebase.document_facets df
-                    JOIN knowledgebase.facets f ON f.id = df.facet_id
-                    WHERE df.document_id = d.id AND f.facet_key = ANY($9)
-                )
-            )
-        ),
-        candidates AS (
-            SELECT
-                c.id,
-                c.document_id,
-                c.section_id,
-                c.content,
-                c.metadata,
-                (1 - ((c.embedding::vector(%1$s)) <=> ($1::vector(%1$s)))) AS v_score,
-                ROW_NUMBER() OVER (ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))) AS v_rank
-            FROM knowledgebase.chunks c
-            WHERE c.embedding IS NOT NULL
-              AND vector_dims(c.embedding) = %1$s
-              AND c.document_id IN (SELECT id FROM authorized_docs)
-              AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
-              AND ($3 IS NULL OR (1 - ((c.embedding::vector(%1$s)) <=> ($1::vector(%1$s)))) >= $3)
-            ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))
-            LIMIT $4
-        )
-        SELECT
-            c.id,
-            ad.id,
-            ad.title,
-            ds.heading,
-            c.content,
-            c.metadata ->> 'facet_path',
-            c.metadata,
-            c.v_score::DOUBLE PRECISION,
-            NULL::REAL,
-            c.v_score::DOUBLE PRECISION,
-            c.v_rank::INT,
-            NULL::INT
-        FROM candidates c
-        JOIN authorized_docs ad ON ad.id = c.document_id
-        LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-        ORDER BY c.v_score DESC, ad.title ASC
-    $q$, v_query_dim);
-
-    RETURN QUERY EXECUTE v_sql
-    USING p_query_embedding, p_model_name, p_min_vector_similarity, v_limit,
-          p_allowed_categories, p_tenant_id, p_scope_id, p_include_global, p_facet_keys;
-END;
-$$;
-
-
--- ============================================================================
--- 2. Full-Text Search RPCs (BM25-like OR fallback + ×2 strict AND boost)
--- ============================================================================
-CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text(
-    p_kb_token TEXT,
-    p_query TEXT,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_fts_config TEXT DEFAULT 'english',
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-DECLARE
-    v_tsquery_strict tsquery;
-    v_tsquery_or tsquery;
-    v_token_id UUID;
-    v_tenant_id UUID;
-    v_token_meta JSONB;
-    v_token_categories TEXT[];
-    v_is_rls BOOLEAN;
-BEGIN
-    v_token_id := knowledgebase.assert_retrieval_access(p_kb_token);
-    v_is_rls := (v_token_id IS NULL AND knowledgebase.is_rls_authenticated());
-
-    IF v_token_id IS NOT NULL THEN
-        SELECT t.tenant_id, t.metadata INTO v_tenant_id, v_token_meta
-        FROM knowledgebase.access_tokens t WHERE t.id = v_token_id;
-
-        IF v_token_meta ? 'allowed_categories' THEN
-            SELECT ARRAY(SELECT jsonb_array_elements_text(v_token_meta -> 'allowed_categories'))
-            INTO v_token_categories;
-        END IF;
-    END IF;
-
-    IF p_query IS NULL OR btrim(p_query) = '' THEN
-        RAISE EXCEPTION 'Full-text query is required';
-    END IF;
-
-    SELECT q.strict_query, q.relaxed_query
-    INTO v_tsquery_strict, v_tsquery_or
-    FROM knowledgebase.build_fts_queries(p_query, p_fts_config) q;
-
-    IF v_tsquery_or IS NULL THEN
-        RETURN;
-    END IF;
-
-    RETURN QUERY
-    WITH authorized_docs AS MATERIALIZED (
-        SELECT d.id, d.title
-        FROM knowledgebase.documents d
-        WHERE (
-            (v_token_id IS NOT NULL AND (v_token_categories IS NULL OR d.top_level_category = ANY(v_token_categories)))
-            OR (v_is_rls AND ((p_allowed_categories IS NOT NULL AND d.top_level_category = ANY(p_allowed_categories)) OR d.top_level_category IS DISTINCT FROM 'system'))
-            OR (v_token_id IS NULL AND NOT v_is_rls)
-        )
-        AND (
-            (v_token_id IS NULL AND NOT v_is_rls)
-            OR (v_token_id IS NOT NULL AND (
-                (v_tenant_id IS NULL AND (p_tenant_id IS NULL OR d.tenant_id = p_tenant_id))
-                OR (v_tenant_id IS NOT NULL AND d.tenant_id = v_tenant_id)
-            ))
-            OR (v_is_rls AND (
-                (p_include_global AND d.tenant_id IS NULL AND knowledgebase.can_read_document_row(d.tenant_id, d.scope_id, d.owner_id, d.top_level_category, d.id))
-                OR (d.tenant_id IS NOT NULL
-                    AND (p_tenant_id IS NULL OR d.tenant_id = p_tenant_id)
-                    AND (p_scope_id IS NULL OR d.scope_id = p_scope_id)
-                    AND knowledgebase.can_read_document_row(d.tenant_id, d.scope_id, d.owner_id, d.top_level_category, d.id)
-                )
-            ))
-        )
-        AND (
-            p_facet_keys IS NULL
-            OR EXISTS (
-                SELECT 1
-                FROM knowledgebase.document_facets df
-                JOIN knowledgebase.facets f ON f.id = df.facet_id
-                WHERE df.document_id = d.id AND f.facet_key = ANY(p_facet_keys)
-            )
-        )
-    ),
-    scored AS (
-        SELECT
-            c.id,
-            c.document_id,
-            c.section_id,
-            c.content,
-            c.metadata,
-            (
-                (CASE WHEN v_tsquery_strict IS NOT NULL AND c.search_vector @@ v_tsquery_strict THEN 2.0 ELSE 1.0 END)
-                * ts_rank_cd(c.search_vector, v_tsquery_or, 32)
-            )::REAL AS t_score
-        FROM knowledgebase.chunks c
-        WHERE c.search_vector @@ v_tsquery_or
-          AND c.document_id IN (SELECT id FROM authorized_docs)
-    ),
-    candidates AS (
-        SELECT
-            s.*,
-            ROW_NUMBER() OVER (ORDER BY s.t_score DESC, s.id ASC) AS t_rank
-        FROM scored s
-        ORDER BY s.t_score DESC, s.id ASC
-        LIMIT GREATEST(COALESCE(p_match_count, 5), 1)
-    )
-    SELECT
-        c.id AS chunk_id,
-        ad.id AS document_id,
-        ad.title AS document_title,
-        ds.heading AS section_title,
-        c.content AS chunk_text,
-        c.metadata ->> 'facet_path' AS facet_path,
-        c.metadata AS metadata,
-        NULL::DOUBLE PRECISION AS vector_score,
-        c.t_score AS text_score,
-        c.t_score::DOUBLE PRECISION AS hybrid_score,
-        NULL::INT AS vector_rank,
-        c.t_rank::INT AS text_rank
-    FROM candidates c
-    JOIN authorized_docs ad ON ad.id = c.document_id
-    LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-    ORDER BY c.t_score DESC, ad.title ASC;
-END;
-$$;
-
--- Full-Text Search RLS-only RPC (SECURITY INVOKER)
-CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text_rls(
-    p_query TEXT,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_fts_config TEXT DEFAULT 'english',
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-DECLARE
-    v_tsquery_strict tsquery;
-    v_tsquery_or tsquery;
-BEGIN
-    IF p_query IS NULL OR btrim(p_query) = '' THEN
-        RAISE EXCEPTION 'Full-text query is required';
-    END IF;
-
-    SELECT q.strict_query, q.relaxed_query
-    INTO v_tsquery_strict, v_tsquery_or
-    FROM knowledgebase.build_fts_queries(p_query, p_fts_config) q;
-
-    IF v_tsquery_or IS NULL THEN
-        RETURN;
-    END IF;
-
-    RETURN QUERY
-    WITH authorized_docs AS MATERIALIZED (
-        SELECT d.id, d.title
-        FROM knowledgebase.documents d
-        WHERE (
-            (p_allowed_categories IS NOT NULL AND d.top_level_category = ANY(p_allowed_categories))
-            OR d.top_level_category IS DISTINCT FROM 'system'
-        )
-        AND (
-            (p_include_global AND d.tenant_id IS NULL)
-            OR (d.tenant_id IS NOT NULL
-                AND (p_tenant_id IS NULL OR d.tenant_id = p_tenant_id)
-                AND (p_scope_id IS NULL OR d.scope_id = p_scope_id)
-            )
-        )
-        AND (
-            p_facet_keys IS NULL
-            OR EXISTS (
-                SELECT 1 FROM knowledgebase.document_facets df
-                JOIN knowledgebase.facets f ON f.id = df.facet_id
-                WHERE df.document_id = d.id AND f.facet_key = ANY(p_facet_keys)
-            )
-        )
-    ),
-    scored AS (
-        SELECT
-            c.id,
-            c.document_id,
-            c.section_id,
-            c.content,
-            c.metadata,
-            (
-                (CASE WHEN v_tsquery_strict IS NOT NULL AND c.search_vector @@ v_tsquery_strict THEN 2.0 ELSE 1.0 END)
-                * ts_rank_cd(c.search_vector, v_tsquery_or, 32)
-            )::REAL AS t_score
-        FROM knowledgebase.chunks c
-        WHERE c.search_vector @@ v_tsquery_or
-          AND c.document_id IN (SELECT id FROM authorized_docs)
-    ),
-    candidates AS (
-        SELECT
-            s.*,
-            ROW_NUMBER() OVER (ORDER BY s.t_score DESC, s.id ASC) AS t_rank
-        FROM scored s
-        ORDER BY s.t_score DESC, s.id ASC
-        LIMIT GREATEST(COALESCE(p_match_count, 5), 1)
-    )
-    SELECT
-        c.id,
-        ad.id,
-        ad.title,
-        ds.heading,
-        c.content,
-        c.metadata ->> 'facet_path',
-        c.metadata,
-        NULL::DOUBLE PRECISION,
-        c.t_score,
-        c.t_score::DOUBLE PRECISION,
-        NULL::INT,
-        c.t_rank::INT
-    FROM candidates c
-    JOIN authorized_docs ad ON ad.id = c.document_id
-    LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-    ORDER BY c.t_score DESC, ad.title ASC;
-END;
-$$;
-
 
 -- ============================================================================
 -- 3. Hybrid Search RPC (HNSW Expression Cast + Bilingual FTS OR-Fallback + RRF)
@@ -1123,5 +602,211 @@ BEGIN
     USING p_query_embedding, p_model_name, p_min_vector_similarity, v_candidate_count,
           v_tsquery_strict, v_tsquery_or, v_vector_weight, v_text_weight, v_rrf_k,
           p_allowed_categories, p_tenant_id, p_scope_id, p_include_global, p_facet_keys, v_limit;
+END;
+$$;
+
+-- ============================================================================
+-- 3.5 Thin Vector & FTS Wrappers (Single Source of Truth: search_chunks_hybrid*)
+-- Preserves 100% of public RPC signatures, validation errors, and return columns
+-- while delegating all HNSW dispatch, bilingual FTS, and RLS filtering to the core.
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding(
+    p_kb_token TEXT,
+    p_query_embedding VECTOR,
+    p_match_count INT DEFAULT 5,
+    p_facet_keys TEXT[] DEFAULT NULL,
+    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
+    p_ef_search INT DEFAULT NULL,
+    p_tenant_id UUID DEFAULT NULL,
+    p_scope_id UUID DEFAULT NULL,
+    p_include_global BOOLEAN DEFAULT TRUE,
+    p_allowed_categories TEXT[] DEFAULT NULL,
+    p_model_name TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
+    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
+    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    IF p_query_embedding IS NULL THEN
+        RAISE EXCEPTION 'Query embedding is required';
+    END IF;
+    RETURN QUERY
+    SELECT
+        r.chunk_id, r.document_id, r.document_title, r.section_title,
+        r.chunk_text, r.facet_path, r.metadata, r.vector_score,
+        NULL::REAL AS text_score, r.vector_score AS hybrid_score,
+        r.vector_rank, NULL::INT AS text_rank
+    FROM knowledgebase.search_chunks_hybrid(
+        p_kb_token => p_kb_token,
+        p_query => NULL,
+        p_query_embedding => p_query_embedding,
+        p_match_count => p_match_count,
+        p_facet_keys => p_facet_keys,
+        p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
+        p_vector_weight => 1.0,
+        p_text_weight => 0.0,
+        p_min_vector_similarity => p_min_vector_similarity,
+        p_ef_search => p_ef_search,
+        p_tenant_id => p_tenant_id,
+        p_scope_id => p_scope_id,
+        p_include_global => p_include_global,
+        p_allowed_categories => p_allowed_categories,
+        p_model_name => p_model_name
+    ) r
+    ORDER BY r.vector_score DESC, r.document_title ASC;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding_rls(
+    p_query_embedding VECTOR,
+    p_match_count INT DEFAULT 5,
+    p_facet_keys TEXT[] DEFAULT NULL,
+    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
+    p_ef_search INT DEFAULT NULL,
+    p_tenant_id UUID DEFAULT NULL,
+    p_scope_id UUID DEFAULT NULL,
+    p_include_global BOOLEAN DEFAULT TRUE,
+    p_allowed_categories TEXT[] DEFAULT NULL,
+    p_model_name TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
+    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
+    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    IF p_query_embedding IS NULL THEN
+        RAISE EXCEPTION 'Query embedding is required';
+    END IF;
+    RETURN QUERY
+    SELECT
+        r.chunk_id, r.document_id, r.document_title, r.section_title,
+        r.chunk_text, r.facet_path, r.metadata, r.vector_score,
+        NULL::REAL AS text_score, r.vector_score AS hybrid_score,
+        r.vector_rank, NULL::INT AS text_rank
+    FROM knowledgebase.search_chunks_hybrid_rls(
+        p_query => NULL,
+        p_query_embedding => p_query_embedding,
+        p_match_count => p_match_count,
+        p_facet_keys => p_facet_keys,
+        p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
+        p_vector_weight => 1.0,
+        p_text_weight => 0.0,
+        p_min_vector_similarity => p_min_vector_similarity,
+        p_ef_search => p_ef_search,
+        p_tenant_id => p_tenant_id,
+        p_scope_id => p_scope_id,
+        p_include_global => p_include_global,
+        p_allowed_categories => p_allowed_categories,
+        p_model_name => p_model_name
+    ) r
+    ORDER BY r.vector_score DESC, r.document_title ASC;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text(
+    p_kb_token TEXT,
+    p_query TEXT,
+    p_match_count INT DEFAULT 5,
+    p_facet_keys TEXT[] DEFAULT NULL,
+    p_fts_config TEXT DEFAULT 'english',
+    p_tenant_id UUID DEFAULT NULL,
+    p_scope_id UUID DEFAULT NULL,
+    p_include_global BOOLEAN DEFAULT TRUE,
+    p_allowed_categories TEXT[] DEFAULT NULL
+)
+RETURNS TABLE (
+    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
+    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
+    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    IF p_query IS NULL OR btrim(p_query) = '' THEN
+        RAISE EXCEPTION 'Full-text query is required';
+    END IF;
+    RETURN QUERY
+    SELECT
+        r.chunk_id, r.document_id, r.document_title, r.section_title,
+        r.chunk_text, r.facet_path, r.metadata, NULL::DOUBLE PRECISION AS vector_score,
+        r.text_score, r.text_score::DOUBLE PRECISION AS hybrid_score,
+        NULL::INT AS vector_rank, r.text_rank
+    FROM knowledgebase.search_chunks_hybrid(
+        p_kb_token => p_kb_token,
+        p_query => p_query,
+        p_query_embedding => NULL::vector,
+        p_match_count => p_match_count,
+        p_facet_keys => p_facet_keys,
+        p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
+        p_vector_weight => 0.0,
+        p_text_weight => 1.0,
+        p_fts_config => p_fts_config,
+        p_tenant_id => p_tenant_id,
+        p_scope_id => p_scope_id,
+        p_include_global => p_include_global,
+        p_allowed_categories => p_allowed_categories
+    ) r
+    ORDER BY r.text_score DESC, r.document_title ASC;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text_rls(
+    p_query TEXT,
+    p_match_count INT DEFAULT 5,
+    p_facet_keys TEXT[] DEFAULT NULL,
+    p_fts_config TEXT DEFAULT 'english',
+    p_tenant_id UUID DEFAULT NULL,
+    p_scope_id UUID DEFAULT NULL,
+    p_include_global BOOLEAN DEFAULT TRUE,
+    p_allowed_categories TEXT[] DEFAULT NULL
+)
+RETURNS TABLE (
+    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
+    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
+    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    IF p_query IS NULL OR btrim(p_query) = '' THEN
+        RAISE EXCEPTION 'Full-text query is required';
+    END IF;
+    RETURN QUERY
+    SELECT
+        r.chunk_id, r.document_id, r.document_title, r.section_title,
+        r.chunk_text, r.facet_path, r.metadata, NULL::DOUBLE PRECISION AS vector_score,
+        r.text_score, r.text_score::DOUBLE PRECISION AS hybrid_score,
+        NULL::INT AS vector_rank, r.text_rank
+    FROM knowledgebase.search_chunks_hybrid_rls(
+        p_query => p_query,
+        p_query_embedding => NULL::vector,
+        p_match_count => p_match_count,
+        p_facet_keys => p_facet_keys,
+        p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
+        p_vector_weight => 0.0,
+        p_text_weight => 1.0,
+        p_fts_config => p_fts_config,
+        p_tenant_id => p_tenant_id,
+        p_scope_id => p_scope_id,
+        p_include_global => p_include_global,
+        p_allowed_categories => p_allowed_categories
+    ) r
+    ORDER BY r.text_score DESC, r.document_title ASC;
 END;
 $$;

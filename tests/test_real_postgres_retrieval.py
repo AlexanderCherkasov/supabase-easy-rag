@@ -37,7 +37,8 @@ class TestPostgresRetrievalPlansAndBenchmarks(unittest.TestCase):
         self.assertIn("p_fts_config", functions_sql)
         self.assertIn("p_min_vector_similarity", functions_sql)
         self.assertIn("ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))", functions_sql)
-        self.assertIn("c.search_vector @@ v_tsquery", functions_sql)
+        self.assertIn("c.search_vector @@ $5", functions_sql)
+        self.assertIn("c.search_vector @@ $6", functions_sql)
 
     def test_explain_analyze_plan_simulation(self):
         """Verifies that the generated queries produce the expected plan patterns (HNSW + GIN)."""

@@ -28,157 +28,100 @@ def _sanitize_tenant_id(tenant_id: str | uuid.UUID | None) -> str | None:
         raise ValueError(f"tenant_id must be a valid UUID, got '{tenant_id}'") from exc
 
 
+def _list_params(tenant_id: str | uuid.UUID | None) -> dict[str, Any]:
+    clean = _sanitize_tenant_id(tenant_id)
+    return {"p_tenant_id": clean} if clean is not None else {}
+
+
+def _ensure_params(dimension: int, tenant_id: str | uuid.UUID | None, m: int, ef_construction: int) -> dict[str, Any]:
+    if dimension <= 0:
+        raise ValueError("Dimension must be a positive integer")
+    params: dict[str, Any] = {"p_dimension": dimension, "p_m": m, "p_ef_construction": ef_construction}
+    clean = _sanitize_tenant_id(tenant_id)
+    if clean is not None:
+        params["p_tenant_id"] = clean
+    return params
+
+
+def _drop_params(dimension: int, tenant_id: str | uuid.UUID | None) -> dict[str, Any]:
+    if dimension <= 0:
+        raise ValueError("Dimension must be a positive integer")
+    params: dict[str, Any] = {"p_dimension": dimension}
+    clean = _sanitize_tenant_id(tenant_id)
+    if clean is not None:
+        params["p_tenant_id"] = clean
+    return params
+
+
 class IndexManager:
     """Management of dynamic vector indexes in PostgreSQL / pgvector."""
 
-    def __init__(
-        self,
-        postgrest_client: SyncPostgrestClient,
-        schema_name: str = "knowledgebase",
-    ) -> None:
+    def __init__(self, postgrest_client: SyncPostgrestClient, schema_name: str = "knowledgebase") -> None:
         self.client = postgrest_client
         self.schema_name = schema_name
 
-    def list_vector_indexes(self, tenant_id: str | uuid.UUID | None = None) -> list[dict[str, Any]]:
-        """List all partial HNSW vector indexes created on knowledgebase.chunks."""
-        clean_tenant = _sanitize_tenant_id(tenant_id)
-        params: dict[str, Any] = {}
-        if clean_tenant is not None:
-            params["p_tenant_id"] = clean_tenant
+    def _call(self, fn: str, params: dict[str, Any], err_msg: str) -> Any:
         try:
-            resp = self.client.schema(self.schema_name).rpc("list_vector_indexes", params).execute()
-            data = getattr(resp, "data", None)
-            return data if isinstance(data, list) else []
+            resp = self.client.schema(self.schema_name).rpc(fn, params).execute()
+            return getattr(resp, "data", None)
         except Exception as exc:
-            raise EasyRagError(f"Failed to list vector indexes: {exc}") from exc
+            raise EasyRagError(f"{err_msg}: {exc}") from exc
+
+    def list_vector_indexes(self, tenant_id: str | uuid.UUID | None = None) -> list[dict[str, Any]]:
+        data = self._call("list_vector_indexes", _list_params(tenant_id), "Failed to list vector indexes")
+        return data if isinstance(data, list) else []
 
     def ensure_vector_index(
-        self,
-        dimension: int,
-        tenant_id: str | uuid.UUID | None = None,
-        m: int = 16,
-        ef_construction: int = 64,
+        self, dimension: int, tenant_id: str | uuid.UUID | None = None, m: int = 16, ef_construction: int = 64
     ) -> str:
-        """Create or ensure an HNSW index for the specified vector dimension and tenant."""
-        if dimension <= 0:
-            raise ValueError("Dimension must be a positive integer")
-        clean_tenant = _sanitize_tenant_id(tenant_id)
-        params: dict[str, Any] = {
-            "p_dimension": dimension,
-            "p_m": m,
-            "p_ef_construction": ef_construction,
-        }
-        if clean_tenant is not None:
-            params["p_tenant_id"] = clean_tenant
-        try:
-            resp = (
-                self.client.schema(self.schema_name)
-                .rpc(
-                    "ensure_vector_index",
-                    params,
-                )
-                .execute()
-            )
-            return str(getattr(resp, "data", ""))
-        except Exception as exc:
-            raise EasyRagError(f"Failed to ensure vector index for dimension {dimension}: {exc}") from exc
+        data = self._call(
+            "ensure_vector_index",
+            _ensure_params(dimension, tenant_id, m, ef_construction),
+            f"Failed to ensure vector index for dimension {dimension}",
+        )
+        return str(data if data is not None else "")
 
-    def drop_vector_index(
-        self,
-        dimension: int,
-        tenant_id: str | uuid.UUID | None = None,
-    ) -> str:
-        """Drop an HNSW index for the specified vector dimension and tenant."""
-        if dimension <= 0:
-            raise ValueError("Dimension must be a positive integer")
-        clean_tenant = _sanitize_tenant_id(tenant_id)
-        params: dict[str, Any] = {"p_dimension": dimension}
-        if clean_tenant is not None:
-            params["p_tenant_id"] = clean_tenant
-        try:
-            resp = (
-                self.client.schema(self.schema_name)
-                .rpc("drop_vector_index", params)
-                .execute()
-            )
-            return str(getattr(resp, "data", ""))
-        except Exception as exc:
-            raise EasyRagError(f"Failed to drop vector index for dimension {dimension}: {exc}") from exc
+    def drop_vector_index(self, dimension: int, tenant_id: str | uuid.UUID | None = None) -> str:
+        data = self._call(
+            "drop_vector_index",
+            _drop_params(dimension, tenant_id),
+            f"Failed to drop vector index for dimension {dimension}",
+        )
+        return str(data if data is not None else "")
 
 
 class AsyncIndexManager:
     """Async management of dynamic vector indexes in PostgreSQL / pgvector."""
 
-    def __init__(
-        self,
-        postgrest_client: AsyncPostgrestClient,
-        schema_name: str = "knowledgebase",
-    ) -> None:
+    def __init__(self, postgrest_client: AsyncPostgrestClient, schema_name: str = "knowledgebase") -> None:
         self.client = postgrest_client
         self.schema_name = schema_name
 
-    async def list_vector_indexes(self, tenant_id: str | uuid.UUID | None = None) -> list[dict[str, Any]]:
-        """List all partial HNSW vector indexes created on knowledgebase.chunks asynchronously."""
-        clean_tenant = _sanitize_tenant_id(tenant_id)
-        params: dict[str, Any] = {}
-        if clean_tenant is not None:
-            params["p_tenant_id"] = clean_tenant
+    async def _call(self, fn: str, params: dict[str, Any], err_msg: str) -> Any:
         try:
-            resp = await self.client.schema(self.schema_name).rpc("list_vector_indexes", params).execute()
-            data = getattr(resp, "data", None)
-            return data if isinstance(data, list) else []
+            resp = await self.client.schema(self.schema_name).rpc(fn, params).execute()
+            return getattr(resp, "data", None)
         except Exception as exc:
-            raise EasyRagError(f"Failed to list vector indexes: {exc}") from exc
+            raise EasyRagError(f"{err_msg}: {exc}") from exc
+
+    async def list_vector_indexes(self, tenant_id: str | uuid.UUID | None = None) -> list[dict[str, Any]]:
+        data = await self._call("list_vector_indexes", _list_params(tenant_id), "Failed to list vector indexes")
+        return data if isinstance(data, list) else []
 
     async def ensure_vector_index(
-        self,
-        dimension: int,
-        tenant_id: str | uuid.UUID | None = None,
-        m: int = 16,
-        ef_construction: int = 64,
+        self, dimension: int, tenant_id: str | uuid.UUID | None = None, m: int = 16, ef_construction: int = 64
     ) -> str:
-        """Create or ensure an HNSW index for the specified vector dimension and tenant asynchronously."""
-        if dimension <= 0:
-            raise ValueError("Dimension must be a positive integer")
-        clean_tenant = _sanitize_tenant_id(tenant_id)
-        params: dict[str, Any] = {
-            "p_dimension": dimension,
-            "p_m": m,
-            "p_ef_construction": ef_construction,
-        }
-        if clean_tenant is not None:
-            params["p_tenant_id"] = clean_tenant
-        try:
-            resp = await (
-                self.client.schema(self.schema_name)
-                .rpc(
-                    "ensure_vector_index",
-                    params,
-                )
-                .execute()
-            )
-            return str(getattr(resp, "data", ""))
-        except Exception as exc:
-            raise EasyRagError(f"Failed to ensure vector index for dimension {dimension}: {exc}") from exc
+        data = await self._call(
+            "ensure_vector_index",
+            _ensure_params(dimension, tenant_id, m, ef_construction),
+            f"Failed to ensure vector index for dimension {dimension}",
+        )
+        return str(data if data is not None else "")
 
-    async def drop_vector_index(
-        self,
-        dimension: int,
-        tenant_id: str | uuid.UUID | None = None,
-    ) -> str:
-        """Drop an HNSW index for the specified vector dimension and tenant asynchronously."""
-        if dimension <= 0:
-            raise ValueError("Dimension must be a positive integer")
-        clean_tenant = _sanitize_tenant_id(tenant_id)
-        params: dict[str, Any] = {"p_dimension": dimension}
-        if clean_tenant is not None:
-            params["p_tenant_id"] = clean_tenant
-        try:
-            resp = await (
-                self.client.schema(self.schema_name)
-                .rpc("drop_vector_index", params)
-                .execute()
-            )
-            return str(getattr(resp, "data", ""))
-        except Exception as exc:
-            raise EasyRagError(f"Failed to drop vector index for dimension {dimension}: {exc}") from exc
+    async def drop_vector_index(self, dimension: int, tenant_id: str | uuid.UUID | None = None) -> str:
+        data = await self._call(
+            "drop_vector_index",
+            _drop_params(dimension, tenant_id),
+            f"Failed to drop vector index for dimension {dimension}",
+        )
+        return str(data if data is not None else "")

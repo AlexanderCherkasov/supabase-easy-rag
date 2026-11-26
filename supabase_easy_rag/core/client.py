@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from supabase_easy_rag.config import EasyRagConfig
 from supabase_easy_rag.core.exceptions import EasyRagConfigurationError
@@ -14,20 +14,11 @@ from supabase_easy_rag.retrieval.engine import RetrievalEngine
 from supabase_easy_rag.retrieval.postgrest_client import create_postgrest_client
 from supabase_easy_rag.security.tokens import TokenManager
 
-
 _UNSET = object()
 
 
-class EasyRagClient:
-    """Core RAG client — no vendor branching, pure injection.
-
-    Provider is injected explicitly (see examples/):
-        from supabase_easy_rag.providers.azure import AzureEmbeddingProvider
-        connector = AzureEmbeddingProvider(api_key="...", endpoint="...", model="gpt-5.4-nano")
-        client = EasyRagClient(embedding_provider=connector)
-
-    Supports RLS (auth.uid()) and token modes via Supabase config.
-    """
+class _BaseEasyRagClient:
+    """Shared config, RLS/key resolution, and search kwargs helpers for sync & async clients."""
 
     def __init__(
         self,
@@ -44,19 +35,11 @@ class EasyRagClient:
         self.config: EasyRagConfig = config or EasyRagConfig.from_env()
         self.url: str = supabase_url or self.config.supabase_url
         self.user_jwt: str | None = user_jwt
-        self.use_rls: bool = use_rls if use_rls is not None else self.config.use_rls
-        if self.user_jwt:
-            self.use_rls = True
+        self.use_rls: bool = True if self.user_jwt else (use_rls if use_rls is not None else self.config.use_rls)
 
-        self.tenant_id: str | None = (
-            tenant_id if tenant_id is not _UNSET else self.config.tenant_id
-        )
-        self.scope_id: str | None = (
-            scope_id if scope_id is not _UNSET else self.config.scope_id
-        )
-        self.include_global: bool = (
-            include_global if include_global is not _UNSET else self.config.include_global
-        )
+        self.tenant_id: str | None = tenant_id if tenant_id is not _UNSET else self.config.tenant_id
+        self.scope_id: str | None = scope_id if scope_id is not _UNSET else self.config.scope_id
+        self.include_global: bool = include_global if include_global is not _UNSET else self.config.include_global
 
         if self.use_rls:
             resolved_key = supabase_key or self.config.supabase_anon_key
@@ -69,15 +52,81 @@ class EasyRagClient:
         else:
             self.key = supabase_key or self.config.supabase_service_role_key or self.config.supabase_anon_key
 
+        self.provider: BaseEmbeddingProvider | None = embedding_provider
+
+    def for_user(
+        self,
+        user_jwt: str,
+        tenant_id: Any = _UNSET,
+        scope_id: Any = _UNSET,
+        include_global: Any = _UNSET,
+    ) -> Self:
+        return type(self)(
+            supabase_url=self.url,
+            supabase_key=self.config.supabase_anon_key or self.key,
+            embedding_provider=self.provider,
+            config=self.config,
+            user_jwt=user_jwt,
+            use_rls=True,
+            tenant_id=tenant_id if tenant_id is not _UNSET else self.tenant_id,
+            scope_id=scope_id if scope_id is not _UNSET else self.scope_id,
+            include_global=include_global if include_global is not _UNSET else self.include_global,
+        )
+
+    def _resolve_auth_and_scope(
+        self,
+        *,
+        kb_token: str | None,
+        use_rls: bool | None,
+        tenant_id: str | None,
+        scope_id: str | None,
+        include_global: bool | None,
+    ) -> dict[str, Any]:
+        is_rls = bool(self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token))
+        return {
+            "kb_token": None if is_rls else (kb_token or self.config.knowledgebase_access_token),
+            "use_rls": is_rls,
+            "tenant_id": tenant_id if tenant_id is not None else self.tenant_id,
+            "scope_id": scope_id if scope_id is not None else self.scope_id,
+            "include_global": include_global if include_global is not None else self.include_global,
+        }
+
+
+class EasyRagClient(_BaseEasyRagClient):
+    """Core RAG client — no vendor branching, pure injection.
+
+    Supports RLS (auth.uid()) and token modes via Supabase config.
+    """
+
+    def __init__(
+        self,
+        supabase_url: str | None = None,
+        supabase_key: str | None = None,
+        embedding_provider: BaseEmbeddingProvider | None = None,
+        config: EasyRagConfig | None = None,
+        user_jwt: str | None = None,
+        use_rls: bool | None = None,
+        tenant_id: Any = _UNSET,
+        scope_id: Any = _UNSET,
+        include_global: Any = _UNSET,
+    ) -> None:
+        super().__init__(
+            supabase_url=supabase_url,
+            supabase_key=supabase_key,
+            embedding_provider=embedding_provider,
+            config=config,
+            user_jwt=user_jwt,
+            use_rls=use_rls,
+            tenant_id=tenant_id,
+            scope_id=scope_id,
+            include_global=include_global,
+        )
         self.postgrest = create_postgrest_client(
             supabase_url=self.url,
             supabase_key=self.key,
             schema_name=self.config.schema_name,
             user_jwt=self.user_jwt,
         )
-
-        self.provider: BaseEmbeddingProvider | None = embedding_provider
-
         self.retrieval: RetrievalEngine = RetrievalEngine(
             postgrest_client=self.postgrest,
             embedding_provider=self.provider,
@@ -95,37 +144,8 @@ class EasyRagClient:
             if self.provider
             else None
         )
-        self.tokens: TokenManager = TokenManager(
-            postgrest_client=self.postgrest,
-            schema_name=self.config.schema_name,
-        )
-        self.indexes: IndexManager = IndexManager(
-            postgrest_client=self.postgrest,
-            schema_name=self.config.schema_name,
-        )
-
-    def for_user(
-        self,
-        user_jwt: str,
-        tenant_id: Any = _UNSET,
-        scope_id: Any = _UNSET,
-        include_global: Any = _UNSET,
-    ) -> EasyRagClient:
-        anon_key: str = self.config.supabase_anon_key or self.key
-        resolved_tenant = tenant_id if tenant_id is not _UNSET else self.tenant_id
-        resolved_scope = scope_id if scope_id is not _UNSET else self.scope_id
-        resolved_global = include_global if include_global is not _UNSET else self.include_global
-        return EasyRagClient(
-            supabase_url=self.url,
-            supabase_key=anon_key,
-            embedding_provider=self.provider,
-            config=self.config,
-            user_jwt=user_jwt,
-            use_rls=True,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
-        )
+        self.tokens: TokenManager = TokenManager(postgrest_client=self.postgrest, schema_name=self.config.schema_name)
+        self.indexes: IndexManager = IndexManager(postgrest_client=self.postgrest, schema_name=self.config.schema_name)
 
     def search_hybrid(
         self,
@@ -147,55 +167,26 @@ class EasyRagClient:
         allowed_categories: Sequence[str] | None = None,
         model_name: str | None = None,
     ) -> list[SearchResult]:
-        resolved_cand = candidate_count if candidate_count is not None else self.config.candidate_count
-        resolved_rrf_k = rrf_k if rrf_k is not None else self.config.rrf_k
-        resolved_v_weight = vector_weight if vector_weight is not None else self.config.vector_weight
-        resolved_t_weight = text_weight if text_weight is not None else self.config.text_weight
-        resolved_fts_cfg = fts_config if fts_config is not None else self.config.fts_config
-        resolved_min_sim = min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
-        resolved_global = include_global if include_global is not None else self.include_global
-
-        if self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token):
-            return self.retrieval.search_hybrid(
-                query=query,
-                kb_token=None,
-                match_count=match_count,
-                facet_keys=facet_keys,
-                candidate_count=resolved_cand,
-                rrf_k=resolved_rrf_k,
-                vector_weight=resolved_v_weight,
-                text_weight=resolved_t_weight,
-                fts_config=resolved_fts_cfg,
-                min_vector_similarity=resolved_min_sim,
-                use_rls=True,
-                expand_context=expand_context,
-                tenant_id=resolved_tenant,
-                scope_id=resolved_scope,
-                include_global=resolved_global,
-                allowed_categories=allowed_categories,
-                model_name=model_name,
-            )
-        token: str = kb_token or self.config.knowledgebase_access_token
         return self.retrieval.search_hybrid(
             query=query,
-            kb_token=token,
             match_count=match_count,
             facet_keys=facet_keys,
-            candidate_count=resolved_cand,
-            rrf_k=resolved_rrf_k,
-            vector_weight=resolved_v_weight,
-            text_weight=resolved_t_weight,
-            fts_config=resolved_fts_cfg,
-            min_vector_similarity=resolved_min_sim,
-            use_rls=False,
+            candidate_count=candidate_count if candidate_count is not None else self.config.candidate_count,
+            rrf_k=rrf_k if rrf_k is not None else self.config.rrf_k,
+            vector_weight=vector_weight if vector_weight is not None else self.config.vector_weight,
+            text_weight=text_weight if text_weight is not None else self.config.text_weight,
+            fts_config=fts_config if fts_config is not None else self.config.fts_config,
+            min_vector_similarity=min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity,
             expand_context=expand_context,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
+            **self._resolve_auth_and_scope(
+                kb_token=kb_token,
+                use_rls=use_rls,
+                tenant_id=tenant_id,
+                scope_id=scope_id,
+                include_global=include_global,
+            ),
         )
 
     def search_vector(
@@ -213,40 +204,21 @@ class EasyRagClient:
         allowed_categories: Sequence[str] | None = None,
         model_name: str | None = None,
     ) -> list[SearchResult]:
-        resolved_min_sim = min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
-        resolved_global = include_global if include_global is not None else self.include_global
-
-        if self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token):
-            return self.retrieval.search_vector(
-                query=query,
-                kb_token=None,
-                match_count=match_count,
-                facet_keys=facet_keys,
-                min_vector_similarity=resolved_min_sim,
-                use_rls=True,
-                expand_context=expand_context,
-                tenant_id=resolved_tenant,
-                scope_id=resolved_scope,
-                include_global=resolved_global,
-                allowed_categories=allowed_categories,
-                model_name=model_name,
-            )
-        token = kb_token or self.config.knowledgebase_access_token
         return self.retrieval.search_vector(
             query=query,
-            kb_token=token,
             match_count=match_count,
             facet_keys=facet_keys,
-            min_vector_similarity=resolved_min_sim,
-            use_rls=False,
+            min_vector_similarity=min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity,
             expand_context=expand_context,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
+            **self._resolve_auth_and_scope(
+                kb_token=kb_token,
+                use_rls=use_rls,
+                tenant_id=tenant_id,
+                scope_id=scope_id,
+                include_global=include_global,
+            ),
         )
 
     def search_fts(
@@ -263,38 +235,20 @@ class EasyRagClient:
         include_global: bool | None = None,
         allowed_categories: Sequence[str] | None = None,
     ) -> list[SearchResult]:
-        resolved_fts_cfg = fts_config if fts_config is not None else self.config.fts_config
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
-        resolved_global = include_global if include_global is not None else self.include_global
-
-        if self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token):
-            return self.retrieval.search_fts(
-                query=query,
-                kb_token=None,
-                match_count=match_count,
-                facet_keys=facet_keys,
-                fts_config=resolved_fts_cfg,
-                use_rls=True,
-                expand_context=expand_context,
-                tenant_id=resolved_tenant,
-                scope_id=resolved_scope,
-                include_global=resolved_global,
-                allowed_categories=allowed_categories,
-            )
-        token = kb_token or self.config.knowledgebase_access_token
         return self.retrieval.search_fts(
             query=query,
-            kb_token=token,
             match_count=match_count,
             facet_keys=facet_keys,
-            fts_config=resolved_fts_cfg,
-            use_rls=False,
+            fts_config=fts_config if fts_config is not None else self.config.fts_config,
             expand_context=expand_context,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
             allowed_categories=allowed_categories,
+            **self._resolve_auth_and_scope(
+                kb_token=kb_token,
+                use_rls=use_rls,
+                tenant_id=tenant_id,
+                scope_id=scope_id,
+                include_global=include_global,
+            ),
         )
 
     def sync_directory(
@@ -315,8 +269,6 @@ class EasyRagClient:
     ) -> dict[str, Any]:
         if not self.syncer:
             raise RuntimeError("DocumentSyncer requires an explicit embedding_provider (inject via connectors)")
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
         return self.syncer.sync_directory(
             source_root=Path(source_dir),
             pattern=pattern,
@@ -329,14 +281,12 @@ class EasyRagClient:
             chunk_overlap=chunk_overlap,
             max_workers=max_workers,
             force=force,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
+            tenant_id=tenant_id if tenant_id is not None else self.tenant_id,
+            scope_id=scope_id if scope_id is not None else self.scope_id,
         )
 
 
-
-
-class AsyncEasyRagClient:
+class AsyncEasyRagClient(_BaseEasyRagClient):
     """Asynchronous RAG client — supports non-blocking operations in FastAPI/Starlette."""
 
     def __init__(
@@ -354,43 +304,23 @@ class AsyncEasyRagClient:
         from supabase_easy_rag.retrieval.engine import AsyncRetrievalEngine
         from supabase_easy_rag.retrieval.postgrest_client import create_async_postgrest_client
 
-        self.config: EasyRagConfig = config or EasyRagConfig.from_env()
-        self.url: str = supabase_url or self.config.supabase_url
-        self.user_jwt: str | None = user_jwt
-        self.use_rls: bool = use_rls if use_rls is not None else self.config.use_rls
-        if self.user_jwt:
-            self.use_rls = True
-
-        self.tenant_id: str | None = (
-            tenant_id if tenant_id is not _UNSET else self.config.tenant_id
+        super().__init__(
+            supabase_url=supabase_url,
+            supabase_key=supabase_key,
+            embedding_provider=embedding_provider,
+            config=config,
+            user_jwt=user_jwt,
+            use_rls=use_rls,
+            tenant_id=tenant_id,
+            scope_id=scope_id,
+            include_global=include_global,
         )
-        self.scope_id: str | None = (
-            scope_id if scope_id is not _UNSET else self.config.scope_id
-        )
-        self.include_global: bool = (
-            include_global if include_global is not _UNSET else self.config.include_global
-        )
-
-        if self.use_rls:
-            resolved_key = supabase_key or self.config.supabase_anon_key
-            if not resolved_key:
-                raise EasyRagConfigurationError(
-                    "SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY) is required when RLS mode is enabled. "
-                    "Using the service_role key in RLS mode bypasses security policies."
-                )
-            self.key = resolved_key
-        else:
-            self.key = supabase_key or self.config.supabase_service_role_key or self.config.supabase_anon_key
-
         self.postgrest = create_async_postgrest_client(
             supabase_url=self.url,
             supabase_key=self.key,
             schema_name=self.config.schema_name,
             user_jwt=self.user_jwt,
         )
-
-        self.provider: BaseEmbeddingProvider | None = embedding_provider
-
         self.retrieval: AsyncRetrievalEngine = AsyncRetrievalEngine(
             postgrest_client=self.postgrest,
             embedding_provider=self.provider,
@@ -399,29 +329,6 @@ class AsyncEasyRagClient:
         self.indexes: AsyncIndexManager = AsyncIndexManager(
             postgrest_client=self.postgrest,
             schema_name=self.config.schema_name,
-        )
-
-    def for_user(
-        self,
-        user_jwt: str,
-        tenant_id: Any = _UNSET,
-        scope_id: Any = _UNSET,
-        include_global: Any = _UNSET,
-    ) -> AsyncEasyRagClient:
-        anon_key: str = self.config.supabase_anon_key or self.key
-        resolved_tenant = tenant_id if tenant_id is not _UNSET else self.tenant_id
-        resolved_scope = scope_id if scope_id is not _UNSET else self.scope_id
-        resolved_global = include_global if include_global is not _UNSET else self.include_global
-        return AsyncEasyRagClient(
-            supabase_url=self.url,
-            supabase_key=anon_key,
-            embedding_provider=self.provider,
-            config=self.config,
-            user_jwt=user_jwt,
-            use_rls=True,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
         )
 
     async def search_hybrid(
@@ -444,55 +351,26 @@ class AsyncEasyRagClient:
         allowed_categories: Sequence[str] | None = None,
         model_name: str | None = None,
     ) -> list[SearchResult]:
-        resolved_cand = candidate_count if candidate_count is not None else self.config.candidate_count
-        resolved_rrf_k = rrf_k if rrf_k is not None else self.config.rrf_k
-        resolved_v_weight = vector_weight if vector_weight is not None else self.config.vector_weight
-        resolved_t_weight = text_weight if text_weight is not None else self.config.text_weight
-        resolved_fts_cfg = fts_config if fts_config is not None else self.config.fts_config
-        resolved_min_sim = min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
-        resolved_global = include_global if include_global is not None else self.include_global
-
-        if self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token):
-            return await self.retrieval.search_hybrid(
-                query=query,
-                kb_token=None,
-                match_count=match_count,
-                facet_keys=facet_keys,
-                candidate_count=resolved_cand,
-                rrf_k=resolved_rrf_k,
-                vector_weight=resolved_v_weight,
-                text_weight=resolved_t_weight,
-                fts_config=resolved_fts_cfg,
-                min_vector_similarity=resolved_min_sim,
-                use_rls=True,
-                expand_context=expand_context,
-                tenant_id=resolved_tenant,
-                scope_id=resolved_scope,
-                include_global=resolved_global,
-                allowed_categories=allowed_categories,
-                model_name=model_name,
-            )
-        token: str = kb_token or self.config.knowledgebase_access_token
         return await self.retrieval.search_hybrid(
             query=query,
-            kb_token=token,
             match_count=match_count,
             facet_keys=facet_keys,
-            candidate_count=resolved_cand,
-            rrf_k=resolved_rrf_k,
-            vector_weight=resolved_v_weight,
-            text_weight=resolved_t_weight,
-            fts_config=resolved_fts_cfg,
-            min_vector_similarity=resolved_min_sim,
-            use_rls=False,
+            candidate_count=candidate_count if candidate_count is not None else self.config.candidate_count,
+            rrf_k=rrf_k if rrf_k is not None else self.config.rrf_k,
+            vector_weight=vector_weight if vector_weight is not None else self.config.vector_weight,
+            text_weight=text_weight if text_weight is not None else self.config.text_weight,
+            fts_config=fts_config if fts_config is not None else self.config.fts_config,
+            min_vector_similarity=min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity,
             expand_context=expand_context,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
+            **self._resolve_auth_and_scope(
+                kb_token=kb_token,
+                use_rls=use_rls,
+                tenant_id=tenant_id,
+                scope_id=scope_id,
+                include_global=include_global,
+            ),
         )
 
     async def search_vector(
@@ -510,40 +388,21 @@ class AsyncEasyRagClient:
         allowed_categories: Sequence[str] | None = None,
         model_name: str | None = None,
     ) -> list[SearchResult]:
-        resolved_min_sim = min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
-        resolved_global = include_global if include_global is not None else self.include_global
-
-        if self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token):
-            return await self.retrieval.search_vector(
-                query=query,
-                kb_token=None,
-                match_count=match_count,
-                facet_keys=facet_keys,
-                min_vector_similarity=resolved_min_sim,
-                use_rls=True,
-                expand_context=expand_context,
-                tenant_id=resolved_tenant,
-                scope_id=resolved_scope,
-                include_global=resolved_global,
-                allowed_categories=allowed_categories,
-                model_name=model_name,
-            )
-        token = kb_token or self.config.knowledgebase_access_token
         return await self.retrieval.search_vector(
             query=query,
-            kb_token=token,
             match_count=match_count,
             facet_keys=facet_keys,
-            min_vector_similarity=resolved_min_sim,
-            use_rls=False,
+            min_vector_similarity=min_vector_similarity if min_vector_similarity is not None else self.config.min_vector_similarity,
             expand_context=expand_context,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
+            **self._resolve_auth_and_scope(
+                kb_token=kb_token,
+                use_rls=use_rls,
+                tenant_id=tenant_id,
+                scope_id=scope_id,
+                include_global=include_global,
+            ),
         )
 
     async def search_fts(
@@ -560,39 +419,18 @@ class AsyncEasyRagClient:
         include_global: bool | None = None,
         allowed_categories: Sequence[str] | None = None,
     ) -> list[SearchResult]:
-        resolved_fts_cfg = fts_config if fts_config is not None else self.config.fts_config
-        resolved_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        resolved_scope = scope_id if scope_id is not None else self.scope_id
-        resolved_global = include_global if include_global is not None else self.include_global
-
-        if self.use_rls or use_rls or (kb_token is None and not self.config.knowledgebase_access_token):
-            return await self.retrieval.search_fts(
-                query=query,
-                kb_token=None,
-                match_count=match_count,
-                facet_keys=facet_keys,
-                fts_config=resolved_fts_cfg,
-                use_rls=True,
-                expand_context=expand_context,
-                tenant_id=resolved_tenant,
-                scope_id=resolved_scope,
-                include_global=resolved_global,
-                allowed_categories=allowed_categories,
-            )
-        token = kb_token or self.config.knowledgebase_access_token
         return await self.retrieval.search_fts(
             query=query,
-            kb_token=token,
             match_count=match_count,
             facet_keys=facet_keys,
-            fts_config=resolved_fts_cfg,
-            use_rls=False,
+            fts_config=fts_config if fts_config is not None else self.config.fts_config,
             expand_context=expand_context,
-            tenant_id=resolved_tenant,
-            scope_id=resolved_scope,
-            include_global=resolved_global,
             allowed_categories=allowed_categories,
+            **self._resolve_auth_and_scope(
+                kb_token=kb_token,
+                use_rls=use_rls,
+                tenant_id=tenant_id,
+                scope_id=scope_id,
+                include_global=include_global,
+            ),
         )
-
-
-

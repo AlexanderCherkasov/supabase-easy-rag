@@ -44,11 +44,8 @@ jobs:
           PGPASSWORD: postgres
         run: |
           psql -h localhost -p 5432 -U postgres -d postgres -f sql/local_init/00_init_supabase_shim.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20260820000001_knowledgebase_schema.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20260820000002_knowledgebase_functions.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20260823000003_tenant_scoped_access_tokens.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20260824000004_multitenancy_and_user_scoped_ingestion.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20260824000005_dynamic_vector_dimensions_and_model_scoping.sql
+          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261205000001_knowledgebase_schema.sql
+          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261205000002_knowledgebase_functions.sql
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -66,7 +63,6 @@ jobs:
           CI: "true"
           POSTGRES_URL: "postgresql://postgres:postgres@localhost:5432/postgres"
           SUPABASE_URL: "http://localhost:54321"
-          SUPABASE_SERVICE_ROLE_KEY: "dummy-service-key"
           SUPABASE_ANON_KEY: "dummy-anon-key"
           OPENAI_API_KEY: "sk-dummy-key"
           LLM_API_KEY: "sk-dummy-key"

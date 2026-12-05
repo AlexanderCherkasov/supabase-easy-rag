@@ -14,28 +14,47 @@ from supabase_easy_rag.providers.base import BaseEmbeddingProvider
 
 app = typer.Typer(
     name="easy-rag",
-    help="Supabase Easy RAG - Production-ready Hybrid Vector + Full-Text Search Engine",
+    help="Supabase Easy RAG - Zero-service_role Hybrid Vector + Full-Text Search Engine (RLS + Scoped API Tokens)",
     add_completion=False,
 )
 console = Console()
 
 
-def _make_client(user_jwt: str | None = None, use_rls: bool = False) -> EasyRagClient:
-    """Execution-layer helper — explicitly chooses connector (only place with vendor branching)."""
+def _make_client(
+    user_jwt: str | None = None,
+    kb_token: str | None = None,
+    tenant_id: str | None = None,
+    scope_id: str | None = None,
+) -> EasyRagClient:
+    """Execution-layer helper — chooses embedding connector and creates a zero-service_role client."""
     cfg = EasyRagConfig.from_env()
-    # Choose connector explicitly based on config endpoint — example of developer choice
     emb: BaseEmbeddingProvider | None = None
     if cfg.embedding.api_key and cfg.embedding.model and cfg.embedding.endpoint:
-        # Explicit Azure vs OpenAI — developer decides, not lib
         if "openai.azure.com" in cfg.embedding.endpoint or "services.ai.azure.com" in cfg.embedding.endpoint:
             from supabase_easy_rag.providers.azure import AzureEmbeddingProvider
 
-            emb = AzureEmbeddingProvider(api_key=cfg.embedding.api_key, endpoint=cfg.embedding.endpoint, model=cfg.embedding.model)
+            emb = AzureEmbeddingProvider(
+                api_key=cfg.embedding.api_key,
+                endpoint=cfg.embedding.endpoint,
+                model=cfg.embedding.model,
+            )
         else:
             from supabase_easy_rag.providers.openai import OpenAIEmbeddingProvider
 
-            emb = OpenAIEmbeddingProvider(api_key=cfg.embedding.api_key, model=cfg.embedding.model, base_url=cfg.embedding.endpoint)
-    return EasyRagClient(embedding_provider=emb, user_jwt=user_jwt, use_rls=use_rls or bool(user_jwt))
+            emb = OpenAIEmbeddingProvider(
+                api_key=cfg.embedding.api_key,
+                model=cfg.embedding.model,
+                base_url=cfg.embedding.endpoint,
+            )
+    resolved_jwt = None if kb_token else (user_jwt or cfg.user_jwt)
+    return EasyRagClient(
+        embedding_provider=emb,
+        config=cfg,
+        user_jwt=resolved_jwt,
+        kb_token=kb_token if kb_token is not None else (None if resolved_jwt else cfg.knowledgebase_access_token or None),
+        tenant_id=tenant_id if tenant_id is not None else cfg.tenant_id,
+        scope_id=scope_id if scope_id is not None else cfg.scope_id,
+    )
 
 
 @app.command("init-sql")
@@ -69,25 +88,31 @@ def init_sql(
 @app.command("sync")
 def sync_docs(
     directory: Path = typer.Argument(..., help="Path to markdown files directory"),
+    user_jwt: str | None = typer.Option(
+        None, "--user-jwt", help="Supabase Auth user JWT (defaults to SUPABASE_USER_JWT / SUPABASE_ACCESS_TOKEN)"
+    ),
     pattern: str | None = typer.Option(None, "--pattern", "-p", help="Filter files by substring"),
     limit: int | None = typer.Option(None, "--limit", "-l", help="Limit number of files to process"),
-    owner_id: str | None = typer.Option(None, "--owner-id", help="Owner UUID for RLS (documents.owner_id). Overrides metadata."),
-    public: bool = typer.Option(False, "--public", help="Make documents public (owner_id=NULL, readable by all authenticated)"),
+    owner_id: str | None = typer.Option(
+        None, "--owner-id", help="Owner UUID for RLS (documents.owner_id). Overrides metadata."
+    ),
+    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Target tenant UUID (omit for global KB)"),
+    scope_id: str | None = typer.Option(None, "--scope-id", help="Optional precision RBAC scope UUID"),
+    public: bool = typer.Option(
+        False, "--public", help="Make documents global/public (owner_id=NULL, requires KB admin JWT in multitenant DB)"
+    ),
 ):
-    """Sync a directory of Markdown files into Supabase RAG database.
-
-    RLS tip (per Supabase RAG with Permissions): use --owner-id to assign ownership,
-    or --public for shared knowledge base. Without flags, uses auth.uid() default or metadata Owner ID.
-    Use --no-chunking to ingest full documents without splitting into sub-chunks.
-    """
-    rprint(f"[bold blue]Starting sync for directory:[/bold blue] {directory}")
-    client = _make_client()
+    """Sync a directory of Markdown files into Supabase RAG database under RLS."""
+    rprint(f"[bold blue]Starting RLS sync for directory:[/bold blue] {directory}")
+    client = _make_client(user_jwt=user_jwt, tenant_id=tenant_id, scope_id=scope_id)
     result = client.sync_directory(
         source_dir=directory,
         pattern=pattern,
         limit=limit,
         owner_id=owner_id,
         visibility="public" if public else "private",
+        tenant_id=tenant_id,
+        scope_id=scope_id,
     )
 
     rprint("[bold green]✓ Sync Completed![/bold green]")
@@ -98,11 +123,16 @@ def sync_docs(
 @app.command("query")
 def query_rag(
     query_string: str = typer.Argument(..., help="Search query string"),
+    user_jwt: str | None = typer.Option(
+        None, "--user-jwt", help="Supabase Auth user JWT for RLS mode"
+    ),
+    kb_token: str | None = typer.Option(
+        None, "--kb-token", "-t", help="Scoped static API token (kb_live_...) for headless mode"
+    ),
     mode: str = typer.Option("hybrid", "--mode", "-m", help="Search mode: hybrid, vector, fts"),
     match_count: int = typer.Option(5, "--count", "-c", help="Number of results"),
-    kb_token: str | None = typer.Option(None, "--token", "-t", help="Access token (token mode)"),
-    use_rls: bool = typer.Option(False, "--rls", help="Use RLS mode (auth.uid() via SUPABASE_ANON_KEY + user JWT)"),
-    user_jwt: str | None = typer.Option(None, "--user-jwt", help="User JWT for RLS mode"),
+    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Optional tenant UUID filter"),
+    scope_id: str | None = typer.Option(None, "--scope-id", help="Optional scope UUID filter"),
     rrf_k: int = typer.Option(60, "--rrf-k", help="RRF smoothing constant k (default 60)"),
     vector_weight: float = typer.Option(1.0, "--vector-weight", help="RRF vector component weight"),
     text_weight: float = typer.Option(1.0, "--text-weight", help="RRF lexical component weight"),
@@ -111,34 +141,28 @@ def query_rag(
     candidate_count: int | None = typer.Option(None, "--candidate-count", help="Oversampling candidate count"),
     model: str | None = typer.Option(None, "--model", help="Filter search results by embedding model name"),
 ):
-    """Query the Supabase RAG engine directly from terminal with RRF rank fusion."""
-    client = _make_client(user_jwt=user_jwt, use_rls=use_rls or bool(user_jwt))
-    # If RLS, token is None -> _rls RPC; else use token
-    token: str | None = kb_token or client.config.knowledgebase_access_token
-    if use_rls or user_jwt:
-        token = None
+    """Query the Supabase RAG engine via RLS (--user-jwt) or scoped API token (--kb-token)."""
+    client = _make_client(user_jwt=user_jwt, kb_token=kb_token, tenant_id=tenant_id, scope_id=scope_id)
 
     if mode == "vector":
         results = client.search_vector(
             query_string,
-            kb_token=token,
+            kb_token=kb_token,
             match_count=match_count,
             min_vector_similarity=min_similarity,
-            use_rls=bool(use_rls or user_jwt),
             model_name=model,
         )
     elif mode == "fts":
         results = client.search_fts(
             query_string,
-            kb_token=token,
+            kb_token=kb_token,
             match_count=match_count,
             fts_config=fts_config,
-            use_rls=bool(use_rls or user_jwt),
         )
     else:
         results = client.search_hybrid(
             query_string,
-            kb_token=token,
+            kb_token=kb_token,
             match_count=match_count,
             candidate_count=candidate_count,
             rrf_k=rrf_k,
@@ -146,11 +170,11 @@ def query_rag(
             text_weight=text_weight,
             fts_config=fts_config,
             min_vector_similarity=min_similarity,
-            use_rls=bool(use_rls or user_jwt),
             model_name=model,
         )
 
-    table = Table(title=f"RAG Search Results ({mode.upper()})")
+    auth_label = "TOKEN" if (kb_token or client.kb_token) else "RLS"
+    table = Table(title=f"RAG Search Results ({mode.upper()} / {auth_label})")
     table.add_column("Score", style="cyan", no_wrap=True)
     table.add_column("Ranks (V/T)", style="blue", no_wrap=True)
     table.add_column("Title", style="magenta")
@@ -174,42 +198,81 @@ def query_rag(
 
 @app.command("create-token")
 def create_token(
-    name: str = typer.Argument(..., help="Token descriptive name"),
+    name: str = typer.Argument(..., help="Descriptive token name"),
+    user_jwt: str | None = typer.Option(
+        None, "--user-jwt", help="KB Admin Supabase Auth JWT (app_metadata.is_kb_admin=true)"
+    ),
     expires_in_days: int | None = typer.Option(None, "--expires-days", help="Expiry in days"),
-    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Restrict token to this auth user UUID"),
+    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Lock token to a specific tenant UUID (omit = global only)"),
+    scope_id: str | None = typer.Option(None, "--scope-id", help="Optional precision scope UUID lock"),
+    exclude_global: bool = typer.Option(False, "--exclude-global", help="Prevent tenant-locked token from reading global KB"),
+    allowed_category: list[str] | None = typer.Option(None, "--allowed-category", help="Allowed top_level_category (repeatable)"),
 ):
-    """Generate a new RAG access token and save it to database."""
-    client = EasyRagClient()
+    """Create a scoped static API token via KB-admin RPC (zero service_role)."""
+    client = _make_client(user_jwt=user_jwt)
     expires_at = None
     if expires_in_days is not None:
         if expires_in_days <= 0:
             raise typer.BadParameter("--expires-days must be greater than zero")
         expires_at = (datetime.now(timezone.utc) + timedelta(days=expires_in_days)).isoformat()
-    raw_token, row = client.tokens.create_token(name=name, expires_at=expires_at, tenant_id=tenant_id)
+    raw_token, row = client.tokens.create_token(
+        name=name,
+        expires_at=expires_at,
+        tenant_id=tenant_id,
+        scope_id=scope_id,
+        include_global=not exclude_global,
+        allowed_categories=allowed_category,
+    )
 
     rprint("[bold green]✓ Token Created Successfully![/bold green]")
-    rprint(f"[bold yellow]Token Secret (save this):[/bold yellow] {raw_token}")
+    rprint(f"[bold yellow]Token Secret (save once):[/bold yellow] {raw_token}")
     rprint(f"Token ID: {row.get('id')}")
 
 
-@app.command("list-tokens")
-def list_tokens():
-    """List all registered access tokens."""
-    client = EasyRagClient()
-    tokens = client.tokens.list_tokens()
+@app.command("revoke-token")
+def revoke_token(
+    target: str = typer.Argument(..., help="Token UUID or token_name to revoke"),
+    user_jwt: str | None = typer.Option(
+        None, "--user-jwt", help="KB Admin Supabase Auth JWT (app_metadata.is_kb_admin=true)"
+    ),
+):
+    """Revoke a static API token via KB-admin RPC (zero service_role)."""
+    client = _make_client(user_jwt=user_jwt)
+    revoked = client.tokens.revoke_token(target)
+    if revoked:
+        rprint(f"[bold green]✓ Token '{target}' revoked.[/bold green]")
+    else:
+        rprint(f"[bold yellow]No active token matched '{target}'.[/bold yellow]")
 
-    table = Table(title="Access Tokens")
+
+@app.command("list-tokens")
+def list_tokens(
+    user_jwt: str | None = typer.Option(
+        None, "--user-jwt", help="KB Admin Supabase Auth JWT (app_metadata.is_kb_admin=true)"
+    ),
+    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Filter tokens by tenant UUID"),
+):
+    """List scoped static API tokens via KB-admin RPC (zero service_role)."""
+    client = _make_client(user_jwt=user_jwt)
+    tokens = client.tokens.list_tokens(tenant_id=tenant_id)
+
+    table = Table(title="Scoped RAG Access Tokens")
     table.add_column("ID", style="cyan")
     table.add_column("Name", style="magenta")
     table.add_column("Tenant", style="blue")
+    table.add_column("Scope", style="blue")
+    table.add_column("Categories", style="white")
     table.add_column("Active", style="green")
     table.add_column("Last Used", style="yellow")
 
     for tok in tokens:
+        cats = ", ".join(tok.get("allowed_categories") or []) or "default (no system)"
         table.add_row(
             str(tok.get("id")),
             str(tok.get("token_name")),
             str(tok.get("tenant_id") or "Global"),
+            str(tok.get("scope_id") or "-"),
+            cats,
             "Yes" if tok.get("is_active") else "No",
             str(tok.get("last_used_at") or "Never"),
         )
@@ -219,10 +282,13 @@ def list_tokens():
 
 @app.command("list-indexes")
 def list_indexes(
+    user_jwt: str | None = typer.Option(
+        None, "--user-jwt", help="Supabase Auth user JWT (defaults to SUPABASE_USER_JWT / SUPABASE_ACCESS_TOKEN)"
+    ),
     tenant_id: str | None = typer.Option(None, "--tenant-id", help="Filter vector indexes by tenant UUID"),
 ):
-    """List all active partial HNSW vector indexes across tenants and dimensions."""
-    client = EasyRagClient()
+    """List active partial HNSW vector indexes (read-only under authenticated RLS)."""
+    client = _make_client(user_jwt=user_jwt)
     indexes = client.indexes.list_vector_indexes(tenant_id=tenant_id)
 
     table = Table(title="PostgreSQL Vector Indexes (knowledgebase.chunks)")
@@ -244,37 +310,13 @@ def list_indexes(
     console.print(table)
 
 
-@app.command("ensure-index")
-def ensure_index(
-    dimension: int = typer.Argument(..., help="Vector dimension to index (e.g. 1536, 1024, 768, 384)"),
-    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Optional tenant UUID for tenant-isolated index"),
-    m: int = typer.Option(16, "--m", help="HNSW m parameter (max outgoing links per node)"),
-    ef_construction: int = typer.Option(64, "--ef-construction", help="HNSW ef_construction parameter"),
-):
-    """Create or ensure an HNSW index for the specified vector dimension and optional tenant."""
-    client = EasyRagClient()
-    res = client.indexes.ensure_vector_index(dimension=dimension, tenant_id=tenant_id, m=m, ef_construction=ef_construction)
-    rprint(f"[bold green]✓ {res}[/bold green]")
-
-
-@app.command("drop-index")
-def drop_index(
-    dimension: int = typer.Argument(..., help="Vector dimension of the index to drop"),
-    tenant_id: str | None = typer.Option(None, "--tenant-id", help="Optional tenant UUID of the index to drop"),
-):
-    """Drop an HNSW vector index for the specified dimension and optional tenant."""
-    client = EasyRagClient()
-    res = client.indexes.drop_vector_index(dimension=dimension, tenant_id=tenant_id)
-    rprint(f"[bold yellow]✓ {res}[/bold yellow]")
-
-
 @app.command("bench-qwen")
 def bench_qwen():
     """Run full benchmark for Qwen3-Embedding-0.6B (MLX INT8+BF16) on local Supabase."""
     from eval.qwen_mlx_local_eval import run_qwen_benchmark
+
     run_qwen_benchmark()
 
 
 if __name__ == "__main__":
     app()
-

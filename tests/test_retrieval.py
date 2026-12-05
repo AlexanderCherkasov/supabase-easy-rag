@@ -40,11 +40,12 @@ class TestRetrieval(unittest.TestCase):
         ]
 
         engine = RetrievalEngine(postgrest_client=mock_postgrest)
-        res = engine.search_fts(query="test", kb_token="test_token")
+        res = engine.search_fts(query="test")
 
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0].document_title, "Test Doc")
         mock_postgrest.schema.assert_called_with("knowledgebase")
+        self.assertEqual(mock_postgrest.schema.return_value.rpc.call_args[0][0], "search_chunks_full_text_rls")
 
     def test_async_retrieval_engine_search_fts(self):
         import asyncio
@@ -71,10 +72,11 @@ class TestRetrieval(unittest.TestCase):
         from supabase_easy_rag.retrieval.engine import AsyncRetrievalEngine
 
         engine = AsyncRetrievalEngine(postgrest_client=mock_postgrest)
-        res = asyncio.run(engine.search_fts(query="async test", kb_token="test_token"))
+        res = asyncio.run(engine.search_fts(query="async test"))
 
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0].document_title, "Async Doc")
+        self.assertEqual(mock_postgrest.schema.return_value.rpc.call_args[0][0], "search_chunks_full_text_rls")
 
     def test_retrieval_engine_search_hybrid_default_parameters(self):
         mock_postgrest = MagicMock()
@@ -95,16 +97,15 @@ class TestRetrieval(unittest.TestCase):
         ]
 
         engine = RetrievalEngine(postgrest_client=mock_postgrest)
-        res = engine.search_hybrid(query="hybrid test", kb_token="test_token")
+        res = engine.search_hybrid(query="hybrid test")
 
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0].document_title, "Hybrid Doc")
         self.assertEqual(res[0].vector_rank, 1)
         self.assertEqual(res[0].text_rank, 2)
         self.assertEqual(res[0].hybrid_score, 0.031)
+        self.assertEqual(mock_postgrest.schema.return_value.rpc.call_args[0][0], "search_chunks_hybrid_rls")
 
 
 if __name__ == "__main__":
     unittest.main()
-
-

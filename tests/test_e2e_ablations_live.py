@@ -1,16 +1,13 @@
-"""Live End-to-End Ablation Study Test Suite.
+"""Live End-to-End Ablation Study Test Suite (RLS-Only).
 
-Executes real PostgreSQL queries verifying all 10 retrieval ablations on live data:
-1. Vector-only retrieval
-2. Full-Text Search only retrieval
+Executes real PostgreSQL queries under the `authenticated` RLS role verifying
+retrieval ablations on live data:
+1. Vector-only retrieval vs FTS on semantic queries
+2. FTS-only exact error code retrieval
 3. Balanced Hybrid RRF (k=60)
 4. Vector-dominant RRF weighting
-5. Lexical-dominant RRF weighting
-6. RRF constant parameter tuning (k=10 vs k=60 vs k=100)
-7. Candidate pool oversampling (candidate_count=10 vs candidate_count=100)
-8. Filtered ANN (facet constraint) strict boundary enforcement
-9. Minimum vector similarity strict threshold cutoffs
-10. Title ('A') and Section Heading ('B') weight boost in full-text ranking
+5. Filtered ANN (facet constraint) strict boundary enforcement
+6. Minimum vector similarity strict threshold cutoffs
 """
 
 from __future__ import annotations
@@ -90,14 +87,14 @@ def is_postgres_available() -> bool:
 
 @unittest.skipUnless(is_postgres_available(), "Live PostgreSQL instance not reachable")
 class TestLiveAblationsE2E(unittest.TestCase):
-    """End-to-end ablation experiments executed directly against live PostgreSQL + pgvector."""
+    """End-to-end ablation experiments executed under authenticated RLS against live PostgreSQL + pgvector."""
+
+    USER_ID = "44444444-4444-4444-8444-444444444444"
 
     @classmethod
     def setUpClass(cls):
         cls.conn_info = _get_postgres_conn_info()
-        cls.token = "test_ablation_live_token"
 
-        # Create test token and test corpus
         setup_sql = f"""
         DO $$
         DECLARE
@@ -107,9 +104,9 @@ class TestLiveAblationsE2E(unittest.TestCase):
             v_facet_db UUID;
             v_facet_ai UUID;
         BEGIN
-            INSERT INTO knowledgebase.access_tokens (token_name, token_hash, is_active)
-            VALUES ('test_ablation_token', knowledgebase.hash_access_token('{cls.token}'), TRUE)
-            ON CONFLICT (token_hash) DO UPDATE SET is_active = TRUE;
+            INSERT INTO auth.users (id, email)
+            VALUES ('{cls.USER_ID}', 'ablation@test.local')
+            ON CONFLICT (id) DO NOTHING;
 
             INSERT INTO knowledgebase.facets (facet_type, facet_key, label)
             VALUES ('category', 'test_databases', 'Databases')
@@ -121,9 +118,8 @@ class TestLiveAblationsE2E(unittest.TestCase):
             ON CONFLICT (facet_key) DO UPDATE SET label = EXCLUDED.label
             RETURNING id INTO v_facet_ai;
 
-            -- Document 1: Semantic match (synonyms, no exact keyword match)
-            INSERT INTO knowledgebase.documents (document_key, title, checksum)
-            VALUES ('test_ablation_doc_1', 'Automated Machine Intelligence', 'chk_abl_1')
+            INSERT INTO knowledgebase.documents (document_key, title, owner_id, checksum)
+            VALUES ('test_ablation_doc_1', 'Automated Machine Intelligence', NULL, 'chk_abl_1')
             RETURNING id INTO v_doc_semantic;
 
             INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding)
@@ -132,9 +128,8 @@ class TestLiveAblationsE2E(unittest.TestCase):
             INSERT INTO knowledgebase.document_facets (document_id, facet_id)
             VALUES (v_doc_semantic, v_facet_ai) ON CONFLICT DO NOTHING;
 
-            -- Document 2: Exact keyword match (specific error code / exact terminology)
-            INSERT INTO knowledgebase.documents (document_key, title, checksum)
-            VALUES ('test_ablation_doc_2', 'Error Reference Guide', 'chk_abl_2')
+            INSERT INTO knowledgebase.documents (document_key, title, owner_id, checksum)
+            VALUES ('test_ablation_doc_2', 'Error Reference Guide', NULL, 'chk_abl_2')
             RETURNING id INTO v_doc_exact;
 
             INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding)
@@ -143,9 +138,8 @@ class TestLiveAblationsE2E(unittest.TestCase):
             INSERT INTO knowledgebase.document_facets (document_id, facet_id)
             VALUES (v_doc_exact, v_facet_db) ON CONFLICT DO NOTHING;
 
-            -- Document 3: Hybrid match (both semantic similarity and keyword overlap)
-            INSERT INTO knowledgebase.documents (document_key, title, checksum)
-            VALUES ('test_ablation_doc_3', 'PostgreSQL Vector Search Best Practices', 'chk_abl_3')
+            INSERT INTO knowledgebase.documents (document_key, title, owner_id, checksum)
+            VALUES ('test_ablation_doc_3', 'PostgreSQL Vector Search Best Practices', NULL, 'chk_abl_3')
             RETURNING id INTO v_doc_hybrid;
 
             INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding)
@@ -164,15 +158,24 @@ class TestLiveAblationsE2E(unittest.TestCase):
     def tearDownClass(cls):
         _run_psql_query("DELETE FROM knowledgebase.chunks WHERE content LIKE '%[TEST_LIVE]%';", cls.conn_info)
         _run_psql_query("DELETE FROM knowledgebase.documents WHERE document_key LIKE 'test_ablation_%';", cls.conn_info)
-        _run_psql_query(f"DELETE FROM knowledgebase.access_tokens WHERE token_name = 'test_ablation_token';", cls.conn_info)
         _run_psql_query("DELETE FROM knowledgebase.facets WHERE facet_key LIKE 'test_%';", cls.conn_info)
+        _run_psql_query(f"DELETE FROM auth.users WHERE id = '{cls.USER_ID}';", cls.conn_info)
+
+    def _as_user(self, inner_sql: str) -> subprocess.CompletedProcess:
+        return _run_psql_query(
+            f"""
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SET LOCAL "request.jwt.claim.sub" = '{self.USER_ID}';
+            {inner_sql}
+            COMMIT;
+            """,
+            self.conn_info,
+        )
 
     def test_ablation_1_vector_only_vs_fts_on_semantic_query(self):
-        """Ablation 1: On pure conceptual query, vector search finds doc 1 while FTS returns 0."""
-        # Vector only (p_text_weight = 0.0)
-        vec_sql = f"""
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token := '{self.token}',
+        vec_sql = """
+        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
             p_query := 'cognitive decision making'::text,
             p_query_embedding := array_cat(array_fill(1.0, ARRAY[768]), array_fill(0.0, ARRAY[768]))::vector,
             p_vector_weight := 1.0,
@@ -180,14 +183,12 @@ class TestLiveAblationsE2E(unittest.TestCase):
             p_match_count := 1
         );
         """
-        res_vec = _run_psql_query(vec_sql, self.conn_info)
-        self.assertEqual(res_vec.returncode, 0)
+        res_vec = self._as_user(vec_sql)
+        self.assertEqual(res_vec.returncode, 0, res_vec.stderr)
         self.assertIn("Automated Machine Intelligence", res_vec.stdout)
 
-        # FTS only (p_vector_weight = 0.0, query with zero lexical overlap)
-        fts_sql = f"""
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token := '{self.token}',
+        fts_sql = """
+        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
             p_query := 'quantum cryptography protocol'::text,
             p_query_embedding := NULL::vector,
             p_facet_keys := ARRAY['test_ai', 'test_databases'],
@@ -196,15 +197,13 @@ class TestLiveAblationsE2E(unittest.TestCase):
             p_match_count := 1
         );
         """
-        res_fts = _run_psql_query(fts_sql, self.conn_info)
-        self.assertEqual(res_fts.returncode, 0)
-        self.assertEqual(_extract_scalar(res_fts.stdout), "", "FTS should return 0 results when words do not match")
+        res_fts = self._as_user(fts_sql)
+        self.assertEqual(res_fts.returncode, 0, res_fts.stderr)
+        self.assertEqual(_extract_scalar(res_fts.stdout), "")
 
     def test_ablation_2_fts_only_vs_vector_on_exact_code_query(self):
-        """Ablation 2: On exact error code 'ERR_CONN_REFUSED_503', FTS finds doc 2 immediately."""
-        fts_sql = f"""
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token := '{self.token}',
+        fts_sql = """
+        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
             p_query := 'ERR_CONN_REFUSED_503'::text,
             p_query_embedding := NULL::vector,
             p_vector_weight := 0.0,
@@ -212,16 +211,14 @@ class TestLiveAblationsE2E(unittest.TestCase):
             p_match_count := 1
         );
         """
-        res_fts = _run_psql_query(fts_sql, self.conn_info)
-        self.assertEqual(res_fts.returncode, 0)
+        res_fts = self._as_user(fts_sql)
+        self.assertEqual(res_fts.returncode, 0, res_fts.stderr)
         self.assertIn("Error Reference Guide", res_fts.stdout)
 
     def test_ablation_3_hybrid_rrf_fusion(self):
-        """Ablation 3: Balanced Hybrid RRF combines both vector and lexical scores."""
-        hybrid_sql = f"""
+        hybrid_sql = """
         SELECT document_title, hybrid_score, vector_rank, text_rank
-        FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token := '{self.token}',
+        FROM knowledgebase.search_chunks_hybrid_rls(
             p_query := 'pgvector semantic search'::text,
             p_query_embedding := array_cat(array_fill(0.5, ARRAY[768]), array_fill(0.5, ARRAY[768]))::vector,
             p_vector_weight := 1.0,
@@ -229,15 +226,13 @@ class TestLiveAblationsE2E(unittest.TestCase):
             p_match_count := 5
         );
         """
-        res_hybrid = _run_psql_query(hybrid_sql, self.conn_info)
-        self.assertEqual(res_hybrid.returncode, 0)
+        res_hybrid = self._as_user(hybrid_sql)
+        self.assertEqual(res_hybrid.returncode, 0, res_hybrid.stderr)
         self.assertIn("PostgreSQL Vector Search Best Practices", res_hybrid.stdout)
 
     def test_ablation_4_rrf_weighting_variants(self):
-        """Ablation 4: Compares vector-dominant vs text-dominant weights."""
-        vec_dominant_sql = f"""
-        SELECT hybrid_score FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token := '{self.token}',
+        vec_dominant_sql = """
+        SELECT hybrid_score FROM knowledgebase.search_chunks_hybrid_rls(
             p_query := 'pgvector'::text,
             p_query_embedding := array_cat(array_fill(0.5, ARRAY[768]), array_fill(0.5, ARRAY[768]))::vector,
             p_vector_weight := 5.0,
@@ -245,41 +240,36 @@ class TestLiveAblationsE2E(unittest.TestCase):
             p_match_count := 1
         );
         """
-        res_vd = _run_psql_query(vec_dominant_sql, self.conn_info)
+        res_vd = self._as_user(vec_dominant_sql)
+        self.assertEqual(res_vd.returncode, 0, res_vd.stderr)
         score_vd = float(_extract_scalar(res_vd.stdout))
         self.assertGreater(score_vd, 0.0)
 
     def test_ablation_5_filtered_ann_facets(self):
-        """Ablation 5: Facet filtering strictly restricts candidate search space."""
-        # Searching with facet 'test_databases' must NOT return AI doc even with high vector similarity
-        facet_sql = f"""
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token := '{self.token}',
+        facet_sql = """
+        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
             p_query := 'neural reasoning'::text,
             p_query_embedding := array_cat(array_fill(1.0, ARRAY[768]), array_fill(0.0, ARRAY[768]))::vector,
             p_facet_keys := ARRAY['test_databases'],
             p_match_count := 5
         );
         """
-        res = _run_psql_query(facet_sql, self.conn_info)
-        self.assertEqual(res.returncode, 0)
-        self.assertNotIn("Automated Machine Intelligence", res.stdout, "Disjoint facet must exclude AI document")
+        res = self._as_user(facet_sql)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Automated Machine Intelligence", res.stdout)
 
     def test_ablation_6_min_vector_similarity_cutoff(self):
-        """Ablation 6: Strict minimum similarity threshold discards low-similarity vector candidates."""
-        # Query with high similarity threshold (0.95) for orthogonal vector (similarity = 0.0)
-        cutoff_sql = f"""
-        SELECT count(*) FROM knowledgebase.match_chunks_by_embedding(
-            p_kb_token := '{self.token}',
+        cutoff_sql = """
+        SELECT count(*) FROM knowledgebase.match_chunks_by_embedding_rls(
             p_query_embedding := array_cat(array_fill(0.0, ARRAY[768]), array_fill(-1.0, ARRAY[768]))::vector,
             p_min_vector_similarity := 0.5,
             p_match_count := 5
         );
         """
-        res = _run_psql_query(cutoff_sql, self.conn_info)
+        res = self._as_user(cutoff_sql)
+        self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(_extract_scalar(res.stdout), "0")
 
 
 if __name__ == "__main__":
     unittest.main()
-

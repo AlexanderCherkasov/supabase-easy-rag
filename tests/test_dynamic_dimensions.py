@@ -1,15 +1,13 @@
 import asyncio
-import json
 import os
 import subprocess
 import unittest
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
-from supabase_easy_rag.core.client import EasyRagClient
 from supabase_easy_rag.core.models import ParsedDocument
 from supabase_easy_rag.indexes.manager import AsyncIndexManager, IndexManager
 from supabase_easy_rag.ingestion.syncer import DocumentSyncer
@@ -113,19 +111,12 @@ class TestDynamicVectorDimensionsUnit(unittest.TestCase):
             mock_run_res.data = [{"id": "run-001"}]
             mock_table.insert.return_value.execute.return_value = mock_run_res
             mock_table.select.return_value.eq.return_value.execute.return_value.data = []
-
-            # Mock document insert
             mock_table.upsert.return_value.execute.return_value.data = [{"id": "doc-001"}]
 
             syncer.sync_directory(source_root=Path("/fake/docs"))
 
-            # Check chunk payload includes model
-            chunk_upsert_calls = [
-                call for call in mock_table.upsert.call_args_list
-            ]
-            self.assertTrue(len(chunk_upsert_calls) >= 1)
             chunk_payloads = None
-            for call in chunk_upsert_calls:
+            for call in mock_table.upsert.call_args_list:
                 args = call[0]
                 if isinstance(args[0], list) and len(args[0]) > 0 and "embedding" in args[0][0]:
                     chunk_payloads = args[0]
@@ -148,15 +139,14 @@ class TestDynamicVectorDimensionsUnit(unittest.TestCase):
 
         engine.search_vector(
             query="test query",
-            kb_token="token-xyz",
             model_name="custom-override-model",
         )
 
-        called_params = mock_postgrest.schema.return_value.rpc.call_args[0][1]
+        called_fn, called_params = mock_postgrest.schema.return_value.rpc.call_args[0]
+        self.assertEqual(called_fn, "match_chunks_by_embedding_rls")
         self.assertEqual(called_params.get("p_model_name"), "custom-override-model")
 
-    def test_index_manager_methods_sync_and_async(self):
-        # Sync
+    def test_index_manager_is_read_only_sync_and_async(self):
         mock_postgrest = MagicMock()
         mock_rpc = MagicMock()
         mock_postgrest.schema.return_value.rpc.return_value = mock_rpc
@@ -168,21 +158,9 @@ class TestDynamicVectorDimensionsUnit(unittest.TestCase):
         indexes = mgr.list_vector_indexes()
         self.assertEqual(len(indexes), 1)
         self.assertEqual(indexes[0]["dimension"], 1024)
+        self.assertFalse(hasattr(mgr, "ensure_vector_index"))
+        self.assertFalse(hasattr(mgr, "drop_vector_index"))
 
-        mock_rpc.execute.return_value.data = "Created index idx_kb_chunks_hnsw_g_768"
-        res_ensure = mgr.ensure_vector_index(768)
-        self.assertIn("Created index", res_ensure)
-
-        mock_rpc.execute.return_value.data = "Created index idx_kb_chunks_hnsw_t_11111111_1111_1111_1111_111111111111_768"
-        test_t_id = "11111111-1111-1111-1111-111111111111"
-        res_ensure_tenant = mgr.ensure_vector_index(768, tenant_id=test_t_id)
-        self.assertIn("Created index", res_ensure_tenant)
-
-        mock_rpc.execute.return_value.data = "Dropped index idx_kb_chunks_hnsw_g_768"
-        res_drop = mgr.drop_vector_index(768)
-        self.assertIn("Dropped index", res_drop)
-
-        # Async
         async def run_async_test():
             mock_async_postgrest = MagicMock()
             mock_async_rpc = MagicMock()
@@ -194,14 +172,8 @@ class TestDynamicVectorDimensionsUnit(unittest.TestCase):
             async_mgr = AsyncIndexManager(postgrest_client=mock_async_postgrest)
             res_async = await async_mgr.list_vector_indexes()
             self.assertEqual(len(res_async), 1)
-
-            mock_async_rpc.execute = AsyncMock(return_value=MagicMock(data="Created index idx_kb_chunks_hnsw_g_384"))
-            res_async_ensure = await async_mgr.ensure_vector_index(384)
-            self.assertIn("Created index", res_async_ensure)
-
-            mock_async_rpc.execute = AsyncMock(return_value=MagicMock(data="Dropped index idx_kb_chunks_hnsw_g_384"))
-            res_async_drop = await async_mgr.drop_vector_index(384)
-            self.assertIn("Dropped index", res_async_drop)
+            self.assertFalse(hasattr(async_mgr, "ensure_vector_index"))
+            self.assertFalse(hasattr(async_mgr, "drop_vector_index"))
 
         asyncio.run(run_async_test())
 
@@ -216,65 +188,64 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
     def test_live_dynamic_index_creation_and_listing(self):
         tenant_uuid = str(uuid.uuid4())
 
-        # 1. Ensure global index 768
-        res = _run_psql_query(
-            "SELECT knowledgebase.ensure_vector_index(768);",
-            self.conn,
-        )
-        self.assertEqual(res.returncode, 0)
+        # 1. DBA (postgres) can ensure/drop indexes
+        res = _run_psql_query("SELECT knowledgebase.ensure_vector_index(768);", self.conn)
+        self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("idx_kb_chunks_hnsw_g_768", res.stdout)
 
-        # 2. Ensure tenant index 768
         res_tenant = _run_psql_query(
             f"SELECT knowledgebase.ensure_vector_index(768, '{tenant_uuid}'::uuid);",
             self.conn,
         )
-        self.assertEqual(res_tenant.returncode, 0)
+        self.assertEqual(res_tenant.returncode, 0, res_tenant.stderr)
         tenant_sanitized = tenant_uuid.replace("-", "_")
         self.assertIn(f"idx_kb_chunks_hnsw_t_{tenant_sanitized}_768", res_tenant.stdout)
 
-        # 3. List indexes
+        # 2. Authenticated user can list indexes, but CANNOT run index DDL
         res_list = _run_psql_query(
-            "SELECT index_name, tenant_id, dimension, is_global FROM knowledgebase.list_vector_indexes();",
+            """
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SELECT index_name, tenant_id, dimension, is_global FROM knowledgebase.list_vector_indexes();
+            COMMIT;
+            """,
             self.conn,
         )
-        self.assertEqual(res_list.returncode, 0)
+        self.assertEqual(res_list.returncode, 0, res_list.stderr)
         self.assertIn("idx_kb_chunks_hnsw_g_768", res_list.stdout)
         self.assertIn(f"idx_kb_chunks_hnsw_t_{tenant_sanitized}_768", res_list.stdout)
 
-        # 4. Drop tenant index 768
+        for denied_role in ("authenticated", "service_role"):
+            res_denied = _run_psql_query(
+                f"BEGIN; SET LOCAL ROLE {denied_role}; SELECT knowledgebase.ensure_vector_index(512); COMMIT;",
+                self.conn,
+            )
+            self.assertNotEqual(res_denied.returncode, 0, f"{denied_role} must not execute ensure_vector_index")
+
+        # 3. DBA cleanup
         res_drop_tenant = _run_psql_query(
             f"SELECT knowledgebase.drop_vector_index(768, '{tenant_uuid}'::uuid);",
             self.conn,
         )
-        self.assertEqual(res_drop_tenant.returncode, 0)
+        self.assertEqual(res_drop_tenant.returncode, 0, res_drop_tenant.stderr)
         self.assertIn(f"Dropped index idx_kb_chunks_hnsw_t_{tenant_sanitized}_768", res_drop_tenant.stdout)
 
-        # 5. Drop global index 768
-        res_drop = _run_psql_query(
-            "SELECT knowledgebase.drop_vector_index(768);",
-            self.conn,
-        )
-        self.assertEqual(res_drop.returncode, 0)
+        res_drop = _run_psql_query("SELECT knowledgebase.drop_vector_index(768);", self.conn)
+        self.assertEqual(res_drop.returncode, 0, res_drop.stderr)
         self.assertIn("Dropped index idx_kb_chunks_hnsw_g_768", res_drop.stdout)
 
     def test_live_multi_dimension_isolation_and_model_scoping(self):
-        # Clean up existing test docs and create a test token
-        setup_sql = """
+        user_id = "33333333-3333-4333-8333-333333333333"
+        setup_sql = f"""
         DELETE FROM knowledgebase.documents WHERE document_key IN ('test_openai_1536', 'test_qwen_1024');
-        DELETE FROM knowledgebase.access_tokens WHERE token_name = 'test_dim_token';
-
-        INSERT INTO knowledgebase.access_tokens (token_name, token_hash, is_active)
-        VALUES ('test_dim_token', knowledgebase.hash_access_token('test_dim_secret'), TRUE)
-        ON CONFLICT (token_hash) DO NOTHING;
+        INSERT INTO auth.users (id, email) VALUES ('{user_id}', 'dim_user@test.local') ON CONFLICT (id) DO NOTHING;
         """
         _run_psql_query(setup_sql, self.conn)
 
-        # Insert 1536-dim document and chunk
         vec_1536 = "[" + ", ".join(["0.01"] * 1536) + "]"
         sql_1536 = f"""
-        INSERT INTO knowledgebase.documents (id, document_key, title, top_level_category, checksum)
-        VALUES ('11111111-1111-1111-1111-111111111111', 'test_openai_1536', 'OpenAI 1536 Doc', 'docs', 'chk1')
+        INSERT INTO knowledgebase.documents (id, document_key, title, top_level_category, owner_id, checksum)
+        VALUES ('11111111-1111-1111-1111-111111111111', 'test_openai_1536', 'OpenAI 1536 Doc', 'docs', NULL, 'chk1')
         ON CONFLICT (document_key) DO NOTHING;
 
         INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding, metadata)
@@ -290,11 +261,10 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
         res_ins1 = _run_psql_query(sql_1536, self.conn)
         self.assertEqual(res_ins1.returncode, 0, f"Failed to insert 1536-dim: {res_ins1.stderr}")
 
-        # Insert 1024-dim document and chunk
         vec_1024 = "[" + ", ".join(["0.02"] * 1024) + "]"
         sql_1024 = f"""
-        INSERT INTO knowledgebase.documents (id, document_key, title, top_level_category, checksum)
-        VALUES ('22222222-2222-2222-2222-222222222222', 'test_qwen_1024', 'Qwen 1024 Doc', 'docs', 'chk2')
+        INSERT INTO knowledgebase.documents (id, document_key, title, top_level_category, owner_id, checksum)
+        VALUES ('22222222-2222-2222-2222-222222222222', 'test_qwen_1024', 'Qwen 1024 Doc', 'docs', NULL, 'chk2')
         ON CONFLICT (document_key) DO NOTHING;
 
         INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding, metadata)
@@ -310,75 +280,49 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
         res_ins2 = _run_psql_query(sql_1024, self.conn)
         self.assertEqual(res_ins2.returncode, 0, f"Failed to insert 1024-dim: {res_ins2.stderr}")
 
-        # 1. Search with 1024-dim query: MUST succeed and return ONLY the 1024-dim document
+        def _as_auth(inner: str) -> subprocess.CompletedProcess:
+            return _run_psql_query(
+                f"""
+                BEGIN;
+                SET LOCAL ROLE authenticated;
+                SET LOCAL "request.jwt.claim.sub" = '{user_id}';
+                {inner}
+                COMMIT;
+                """,
+                self.conn,
+            )
+
         q_1024 = "[" + ", ".join(["0.02"] * 1024) + "]"
-        sql_search_1024 = f"""
-        SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding(
-            p_kb_token => 'test_dim_secret',
-            p_query_embedding => '{q_1024}'::vector,
-            p_match_count => 5
-        );
-        """
-        res_s1024 = _run_psql_query(sql_search_1024, self.conn)
+        res_s1024 = _as_auth(
+            f"SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding_rls(p_query_embedding => '{q_1024}'::vector, p_match_count => 5);"
+        )
         self.assertEqual(res_s1024.returncode, 0, f"1024 search failed: {res_s1024.stderr}")
         self.assertIn("Qwen 1024 Doc", res_s1024.stdout)
         self.assertNotIn("OpenAI 1536 Doc", res_s1024.stdout)
 
-        # 2. Search with 1536-dim query: MUST succeed and return ONLY the 1536-dim document
         q_1536 = "[" + ", ".join(["0.01"] * 1536) + "]"
-        sql_search_1536 = f"""
-        SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding(
-            p_kb_token => 'test_dim_secret',
-            p_query_embedding => '{q_1536}'::vector,
-            p_match_count => 5
-        );
-        """
-        res_s1536 = _run_psql_query(sql_search_1536, self.conn)
+        res_s1536 = _as_auth(
+            f"SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding_rls(p_query_embedding => '{q_1536}'::vector, p_match_count => 5);"
+        )
         self.assertEqual(res_s1536.returncode, 0, f"1536 search failed: {res_s1536.stderr}")
         self.assertIn("OpenAI 1536 Doc", res_s1536.stdout)
         self.assertNotIn("Qwen 1024 Doc", res_s1536.stdout)
 
-        # 3. Model filter isolation: when filtering by model 'text-embedding-3-small', 1024 query returns 0 rows
-        sql_model_filter = f"""
-        SELECT document_title FROM knowledgebase.match_chunks_by_embedding(
-            p_kb_token => 'test_dim_secret',
-            p_query_embedding => '{q_1024}'::vector,
-            p_match_count => 5,
-            p_model_name => 'text-embedding-3-small'
-        );
-        """
-        res_mfilter = _run_psql_query(sql_model_filter, self.conn)
-        self.assertEqual(res_mfilter.returncode, 0)
+        res_mfilter = _as_auth(
+            f"SELECT document_title FROM knowledgebase.match_chunks_by_embedding_rls(p_query_embedding => '{q_1024}'::vector, p_match_count => 5, p_model_name => 'text-embedding-3-small');"
+        )
+        self.assertEqual(res_mfilter.returncode, 0, res_mfilter.stderr)
         self.assertNotIn("Qwen 1024 Doc", res_mfilter.stdout)
         self.assertNotIn("OpenAI 1536 Doc", res_mfilter.stdout)
 
-        # 4. Hybrid Search with RRF on mixed database
-        sql_hybrid = f"""
-        SELECT document_title, hybrid_score FROM knowledgebase.search_chunks_hybrid(
-            p_kb_token => 'test_dim_secret',
-            p_query => 'Qwen 1024',
-            p_query_embedding => '{q_1024}'::vector,
-            p_match_count => 5
-        );
-        """
-        res_hyb = _run_psql_query(sql_hybrid, self.conn)
+        res_hyb = _as_auth(
+            f"SELECT document_title, hybrid_score FROM knowledgebase.search_chunks_hybrid_rls(p_query => 'Qwen 1024', p_query_embedding => '{q_1024}'::vector, p_match_count => 5);"
+        )
         self.assertEqual(res_hyb.returncode, 0, f"Hybrid search failed: {res_hyb.stderr}")
         self.assertIn("Qwen 1024 Doc", res_hyb.stdout)
 
-        # 5. RLS Variant search
-        sql_rls = f"""
-        SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding_rls(
-            p_query_embedding => '{q_1024}'::vector,
-            p_match_count => 5
-        );
-        """
-        res_rls = _run_psql_query(sql_rls, self.conn)
-        self.assertEqual(res_rls.returncode, 0, f"RLS search failed: {res_rls.stderr}")
-        self.assertIn("Qwen 1024 Doc", res_rls.stdout)
-
-        # Clean up test rows
         _run_psql_query(
-            "DELETE FROM knowledgebase.documents WHERE document_key IN ('test_openai_1536', 'test_qwen_1024'); DELETE FROM knowledgebase.access_tokens WHERE token_name = 'test_dim_token';",
+            f"DELETE FROM knowledgebase.documents WHERE document_key IN ('test_openai_1536', 'test_qwen_1024'); DELETE FROM auth.users WHERE id = '{user_id}';",
             self.conn,
         )
 

@@ -41,11 +41,9 @@ Create a `.env` file in your project directory:
 
 ```env
 SUPABASE_URL=https://<your-project-id>.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=eyJhbGci...
-SUPABASE_ANON_KEY=eyJhbGci...  # needed for RLS mode
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_...  # or SUPABASE_ANON_KEY (service_role keys are rejected)
+SUPABASE_USER_JWT=eyJhbGci...                # Supabase Auth user JWT (for CLI commands)
 OPENAI_API_KEY=sk-...
-# For RLS mode, pass end-user JWT. For backend service token mode:
-KNOWLEDGEBASE_ACCESS_TOKEN=kb_live_default_token
 ```
 
 ---

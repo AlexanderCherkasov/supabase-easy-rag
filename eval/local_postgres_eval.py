@@ -287,7 +287,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.match_chunks_by_embedding(
+                FROM knowledgebase.match_chunks_by_embedding_by_token(
                     p_kb_token := '{token_val}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
@@ -299,7 +299,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.search_chunks_full_text(
+                FROM knowledgebase.search_chunks_full_text_by_token(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_match_count := 10,
@@ -311,7 +311,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.search_chunks_hybrid(
+                FROM knowledgebase.search_chunks_hybrid_by_token(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_query_embedding := '{q_vec_lit}'::vector,

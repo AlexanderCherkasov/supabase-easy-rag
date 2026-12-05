@@ -11,14 +11,8 @@ services:
       POSTGRES_PASSWORD: postgres
     volumes:
       - ./sql/local_init/00_init_supabase_shim.sql:/docker-entrypoint-initdb.d/00_init_supabase_shim.sql:ro
-      - ./supabase/migrations/20260820000001_knowledgebase_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
-      - ./supabase/migrations/20260820000002_knowledgebase_functions.sql:/docker-entrypoint-initdb.d/02_functions.sql:ro
-      - ./supabase/migrations/20260823000003_tenant_scoped_access_tokens.sql:/docker-entrypoint-initdb.d/03_tenant_scoped_access_tokens.sql:ro
-      - ./supabase/migrations/20260824000004_multitenancy_and_user_scoped_ingestion.sql:/docker-entrypoint-initdb.d/04_multitenancy_and_user_scoped_ingestion.sql:ro
-      - ./supabase/migrations/20260824000005_dynamic_vector_dimensions_and_model_scoping.sql:/docker-entrypoint-initdb.d/05_dynamic_vector_dimensions_and_model_scoping.sql:ro
-      - ./supabase/migrations/20260824000006_optimize_hybrid_search_query_plan.sql:/docker-entrypoint-initdb.d/06_optimize_hybrid_search_query_plan.sql:ro
-      - ./supabase/migrations/20261126000006_fix_org_multitenancy_rls_and_fks.sql:/docker-entrypoint-initdb.d/07_fix_org_multitenancy_rls_and_fks.sql:ro
-      - ./supabase/migrations/20261126000007_hnsw_cast_dispatch_and_multilingual_fts.sql:/docker-entrypoint-initdb.d/08_hnsw_cast_dispatch_and_multilingual_fts.sql:ro
+      - ./supabase/migrations/20261205000001_knowledgebase_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./supabase/migrations/20261205000002_knowledgebase_functions.sql:/docker-entrypoint-initdb.d/02_functions.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
       interval: 5s

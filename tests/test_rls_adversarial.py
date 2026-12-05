@@ -322,13 +322,12 @@ class TestRlsAdversarialSecurity(unittest.TestCase):
         base_client = EasyRagClient(
             supabase_url="https://test-tenant.supabase.co",
             supabase_key="anon-key-abc",
-            use_rls=False,
         )
         user_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.user-payload.sig"
         user_client = base_client.for_user(user_jwt=user_jwt)
 
-        self.assertTrue(user_client.use_rls)
         self.assertEqual(user_client.user_jwt, user_jwt)
+        self.assertEqual(user_client.key, "anon-key-abc")
 
     def test_tsquery_and_sql_injection_sanitization(self):
         """Verify queries with SQL/tsquery injection payloads are safely handled without crashes."""

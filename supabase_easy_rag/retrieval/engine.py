@@ -42,7 +42,13 @@ def _parse_search_results(data: Any) -> list[SearchResult]:
 
 def _wrap_rpc_error(function_name: str, exc: Exception) -> EasyRagError:
     msg = str(exc).lower()
-    if "invalid knowledgebase token" in msg or "token is required" in msg:
+    if (
+        "invalid knowledgebase token" in msg
+        or "token is required" in msg
+        or "permission denied" in msg
+        or "row-level security" in msg
+        or "jwt" in msg
+    ):
         return EasyRagAccessError(f"Access denied: {exc}")
     return EasyRagError(f"RPC {function_name} failed: {exc}")
 
@@ -78,11 +84,10 @@ def _select_rpc(
     params: dict[str, Any],
     *,
     kb_token: str | None,
-    use_rls: bool,
 ) -> tuple[str, dict[str, Any]]:
-    if use_rls or kb_token is None:
-        return f"{base_name}_rls", params
-    return base_name, {**params, "p_kb_token": kb_token}
+    if kb_token:
+        return f"{base_name}_by_token", {**params, "p_kb_token": kb_token}
+    return f"{base_name}_rls", params
 
 
 def _apply_context_expansion(
@@ -110,7 +115,7 @@ def _apply_context_expansion(
 
 
 class _BaseRetrievalEngine:
-    """Shared RPC payload builders for sync and async retrieval engines."""
+    """Shared zero-service_role RPC payload builders for RLS and scoped token retrieval."""
 
     def __init__(
         self,
@@ -130,7 +135,6 @@ class _BaseRetrievalEngine:
         match_count: int,
         facet_keys: Sequence[str] | None,
         min_vector_similarity: float | None,
-        use_rls: bool,
         tenant_id: str | None,
         scope_id: str | None,
         include_global: bool | None,
@@ -154,7 +158,7 @@ class _BaseRetrievalEngine:
             provider=self.provider,
             include_model=True,
         )
-        return _select_rpc("match_chunks_by_embedding", params, kb_token=kb_token, use_rls=use_rls)
+        return _select_rpc("match_chunks_by_embedding", params, kb_token=kb_token)
 
     def _prepare_fts_rpc(
         self,
@@ -164,7 +168,6 @@ class _BaseRetrievalEngine:
         match_count: int,
         facet_keys: Sequence[str] | None,
         fts_config: str,
-        use_rls: bool,
         tenant_id: str | None,
         scope_id: str | None,
         include_global: bool | None,
@@ -182,7 +185,7 @@ class _BaseRetrievalEngine:
             include_global=include_global,
             allowed_categories=allowed_categories,
         )
-        return _select_rpc("search_chunks_full_text", params, kb_token=kb_token, use_rls=use_rls)
+        return _select_rpc("search_chunks_full_text", params, kb_token=kb_token)
 
     def _prepare_hybrid_rpc(
         self,
@@ -197,7 +200,6 @@ class _BaseRetrievalEngine:
         text_weight: float,
         fts_config: str,
         min_vector_similarity: float | None,
-        use_rls: bool,
         tenant_id: str | None,
         scope_id: str | None,
         include_global: bool | None,
@@ -232,11 +234,11 @@ class _BaseRetrievalEngine:
             provider=self.provider,
             include_model=True,
         )
-        return _select_rpc("search_chunks_hybrid", params, kb_token=kb_token, use_rls=use_rls)
+        return _select_rpc("search_chunks_hybrid", params, kb_token=kb_token)
 
 
 class RetrievalEngine(_BaseRetrievalEngine):
-    """RAG Search Retrieval Engine over Supabase RPCs."""
+    """Zero-service_role RAG Search Retrieval Engine (RLS + Scoped Token RPCs)."""
 
     def __init__(
         self,
@@ -253,19 +255,41 @@ class RetrievalEngine(_BaseRetrievalEngine):
         except Exception as exc:
             raise _wrap_rpc_error(function_name, exc) from exc
 
-    def _expand_results_sync(self, results: list[SearchResult], mode: str) -> list[SearchResult]:
+    def _expand_results_sync(
+        self, results: list[SearchResult], mode: str, *, kb_token: str | None = None
+    ) -> list[SearchResult]:
         if not results or mode not in ("section", "document"):
             return results
         doc_ids = list({r.document_id for r in results if r.document_id})
         if not doc_ids:
             return results
+        if kb_token:
+            rows = self._rpc(
+                "expand_chunk_context_by_token",
+                {"p_kb_token": kb_token, "p_document_ids": doc_ids},
+            )
+            return _apply_context_expansion(results, rows, mode)
         cols = "document_id,chunk_index,content" if mode == "document" else "document_id,section_id,chunk_index,content"
-        resp = self.client.schema(self.schema_name).table("chunks").select(cols).in_("document_id", doc_ids).order("chunk_index").execute()
+        resp = (
+            self.client.schema(self.schema_name)
+            .table("chunks")
+            .select(cols)
+            .in_("document_id", doc_ids)
+            .order("chunk_index")
+            .execute()
+        )
         return _apply_context_expansion(results, getattr(resp, "data", None), mode)
 
-    def _execute_search(self, fn_name: str, params: dict[str, Any], expand_context: str | None) -> list[SearchResult]:
+    def _execute_search(
+        self,
+        fn_name: str,
+        params: dict[str, Any],
+        expand_context: str | None,
+        *,
+        kb_token: str | None = None,
+    ) -> list[SearchResult]:
         res = _parse_search_results(self._rpc(fn_name, params))
-        return self._expand_results_sync(res, expand_context) if expand_context else res
+        return self._expand_results_sync(res, expand_context, kb_token=kb_token) if expand_context else res
 
     def search_vector(
         self,
@@ -274,7 +298,6 @@ class RetrievalEngine(_BaseRetrievalEngine):
         match_count: int = 5,
         facet_keys: Sequence[str] | None = None,
         min_vector_similarity: float | None = None,
-        use_rls: bool = False,
         expand_context: str | None = None,
         tenant_id: str | None = None,
         scope_id: str | None = None,
@@ -288,14 +311,13 @@ class RetrievalEngine(_BaseRetrievalEngine):
             match_count=match_count,
             facet_keys=facet_keys,
             min_vector_similarity=min_vector_similarity,
-            use_rls=use_rls,
             tenant_id=tenant_id,
             scope_id=scope_id,
             include_global=include_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
         )
-        return self._execute_search(fn, params, expand_context)
+        return self._execute_search(fn, params, expand_context, kb_token=kb_token)
 
     def search_fts(
         self,
@@ -304,7 +326,6 @@ class RetrievalEngine(_BaseRetrievalEngine):
         match_count: int = 5,
         facet_keys: Sequence[str] | None = None,
         fts_config: str = "english",
-        use_rls: bool = False,
         expand_context: str | None = None,
         tenant_id: str | None = None,
         scope_id: str | None = None,
@@ -317,13 +338,12 @@ class RetrievalEngine(_BaseRetrievalEngine):
             match_count=match_count,
             facet_keys=facet_keys,
             fts_config=fts_config,
-            use_rls=use_rls,
             tenant_id=tenant_id,
             scope_id=scope_id,
             include_global=include_global,
             allowed_categories=allowed_categories,
         )
-        return self._execute_search(fn, params, expand_context)
+        return self._execute_search(fn, params, expand_context, kb_token=kb_token)
 
     def search_hybrid(
         self,
@@ -337,7 +357,6 @@ class RetrievalEngine(_BaseRetrievalEngine):
         text_weight: float = 1.0,
         fts_config: str = "english",
         min_vector_similarity: float | None = None,
-        use_rls: bool = False,
         expand_context: str | None = None,
         tenant_id: str | None = None,
         scope_id: str | None = None,
@@ -356,28 +375,26 @@ class RetrievalEngine(_BaseRetrievalEngine):
             text_weight=text_weight,
             fts_config=fts_config,
             min_vector_similarity=min_vector_similarity,
-            use_rls=use_rls,
             tenant_id=tenant_id,
             scope_id=scope_id,
             include_global=include_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
         )
-        return self._execute_search(fn, params, expand_context)
+        return self._execute_search(fn, params, expand_context, kb_token=kb_token)
 
     def get_facets(
         self,
         kb_token: str | None = None,
         facet_type: str | None = None,
-        use_rls: bool = False,
     ) -> list[dict[str, Any]]:
-        fn, params = _select_rpc("get_navigation_facets", {"p_facet_type": facet_type}, kb_token=kb_token, use_rls=use_rls)
+        fn, params = _select_rpc("get_navigation_facets", {"p_facet_type": facet_type}, kb_token=kb_token)
         data = self._rpc(fn, params)
         return data if isinstance(data, list) else []
 
 
 class AsyncRetrievalEngine(_BaseRetrievalEngine):
-    """Asynchronous RAG Search Retrieval Engine over Supabase RPCs."""
+    """Asynchronous zero-service_role RAG Search Retrieval Engine (RLS + Scoped Token RPCs)."""
 
     async def _rpc(self, function_name: str, params: dict[str, Any]) -> Any:
         try:
@@ -386,19 +403,41 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
         except Exception as exc:
             raise _wrap_rpc_error(function_name, exc) from exc
 
-    async def _expand_results_async(self, results: list[SearchResult], mode: str) -> list[SearchResult]:
+    async def _expand_results_async(
+        self, results: list[SearchResult], mode: str, *, kb_token: str | None = None
+    ) -> list[SearchResult]:
         if not results or mode not in ("section", "document"):
             return results
         doc_ids = list({r.document_id for r in results if r.document_id})
         if not doc_ids:
             return results
+        if kb_token:
+            rows = await self._rpc(
+                "expand_chunk_context_by_token",
+                {"p_kb_token": kb_token, "p_document_ids": doc_ids},
+            )
+            return _apply_context_expansion(results, rows, mode)
         cols = "document_id,chunk_index,content" if mode == "document" else "document_id,section_id,chunk_index,content"
-        resp = await self.client.schema(self.schema_name).table("chunks").select(cols).in_("document_id", doc_ids).order("chunk_index").execute()
+        resp = await (
+            self.client.schema(self.schema_name)
+            .table("chunks")
+            .select(cols)
+            .in_("document_id", doc_ids)
+            .order("chunk_index")
+            .execute()
+        )
         return _apply_context_expansion(results, getattr(resp, "data", None), mode)
 
-    async def _execute_search(self, fn_name: str, params: dict[str, Any], expand_context: str | None) -> list[SearchResult]:
+    async def _execute_search(
+        self,
+        fn_name: str,
+        params: dict[str, Any],
+        expand_context: str | None,
+        *,
+        kb_token: str | None = None,
+    ) -> list[SearchResult]:
         res = _parse_search_results(await self._rpc(fn_name, params))
-        return await self._expand_results_async(res, expand_context) if expand_context else res
+        return await self._expand_results_async(res, expand_context, kb_token=kb_token) if expand_context else res
 
     async def search_vector(
         self,
@@ -407,7 +446,6 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
         match_count: int = 5,
         facet_keys: Sequence[str] | None = None,
         min_vector_similarity: float | None = None,
-        use_rls: bool = False,
         expand_context: str | None = None,
         tenant_id: str | None = None,
         scope_id: str | None = None,
@@ -421,14 +459,13 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
             match_count=match_count,
             facet_keys=facet_keys,
             min_vector_similarity=min_vector_similarity,
-            use_rls=use_rls,
             tenant_id=tenant_id,
             scope_id=scope_id,
             include_global=include_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
         )
-        return await self._execute_search(fn, params, expand_context)
+        return await self._execute_search(fn, params, expand_context, kb_token=kb_token)
 
     async def search_fts(
         self,
@@ -437,7 +474,6 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
         match_count: int = 5,
         facet_keys: Sequence[str] | None = None,
         fts_config: str = "english",
-        use_rls: bool = False,
         expand_context: str | None = None,
         tenant_id: str | None = None,
         scope_id: str | None = None,
@@ -450,13 +486,12 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
             match_count=match_count,
             facet_keys=facet_keys,
             fts_config=fts_config,
-            use_rls=use_rls,
             tenant_id=tenant_id,
             scope_id=scope_id,
             include_global=include_global,
             allowed_categories=allowed_categories,
         )
-        return await self._execute_search(fn, params, expand_context)
+        return await self._execute_search(fn, params, expand_context, kb_token=kb_token)
 
     async def search_hybrid(
         self,
@@ -470,7 +505,6 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
         text_weight: float = 1.0,
         fts_config: str = "english",
         min_vector_similarity: float | None = None,
-        use_rls: bool = False,
         expand_context: str | None = None,
         tenant_id: str | None = None,
         scope_id: str | None = None,
@@ -489,21 +523,19 @@ class AsyncRetrievalEngine(_BaseRetrievalEngine):
             text_weight=text_weight,
             fts_config=fts_config,
             min_vector_similarity=min_vector_similarity,
-            use_rls=use_rls,
             tenant_id=tenant_id,
             scope_id=scope_id,
             include_global=include_global,
             allowed_categories=allowed_categories,
             model_name=model_name,
         )
-        return await self._execute_search(fn, params, expand_context)
+        return await self._execute_search(fn, params, expand_context, kb_token=kb_token)
 
     async def get_facets(
         self,
         kb_token: str | None = None,
         facet_type: str | None = None,
-        use_rls: bool = False,
     ) -> list[dict[str, Any]]:
-        fn, params = _select_rpc("get_navigation_facets", {"p_facet_type": facet_type}, kb_token=kb_token, use_rls=use_rls)
+        fn, params = _select_rpc("get_navigation_facets", {"p_facet_type": facet_type}, kb_token=kb_token)
         data = await self._rpc(fn, params)
         return data if isinstance(data, list) else []

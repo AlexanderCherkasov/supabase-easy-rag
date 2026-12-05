@@ -1,17 +1,13 @@
 import unittest
 from unittest.mock import MagicMock
 
+from supabase_easy_rag.config import EasyRagConfig
 from supabase_easy_rag.core.client import EasyRagClient
 from supabase_easy_rag.retrieval.engine import RetrievalEngine
 
 
-class TestCategoryAndTokenIsolation(unittest.TestCase):
-    """Verifies category isolation between User JWT and KB tokens.
-
-    - System documents (top_level_category = 'system') are hidden from standard User JWT.
-    - KB tokens with explicit allowed_categories (e.g. ['system']) can access system documents.
-    - Global documents (tenant_id IS NULL) are accessible when include_global is True.
-    """
+class TestCategoryAndScopeIsolation(unittest.TestCase):
+    """Verifies category & multitenancy scope forwarding in RLS-only retrieval."""
 
     def setUp(self):
         self.tenant_id = "tenant-111"
@@ -28,10 +24,8 @@ class TestCategoryAndTokenIsolation(unittest.TestCase):
 
         engine = RetrievalEngine(postgrest_client=mock_postgrest, embedding_provider=mock_provider)
 
-        # 1. Search with User RLS mode (tenant-scoped, no system category by default)
         engine.search_hybrid(
             query="test query",
-            use_rls=True,
             tenant_id=self.tenant_id,
             scope_id=self.scope_id,
             include_global=True,
@@ -58,74 +52,24 @@ class TestCategoryAndTokenIsolation(unittest.TestCase):
             },
         )
 
-        # 2. Search with KB token (can access system category)
-        mock_postgrest.reset_mock()
-        mock_postgrest.schema.return_value.rpc.return_value = mock_rpc
-        engine.search_hybrid(
-            query="admin query",
-            kb_token="kb_sys_token_999",
-            use_rls=False,
-            allowed_categories=["system"],
-        )
-
-        mock_postgrest.schema.return_value.rpc.assert_called_with(
-            "search_chunks_hybrid",
-            {
-                "p_kb_token": "kb_sys_token_999",
-                "p_query": "admin query",
-                "p_query_embedding": [0.1, 0.2],
-                "p_match_count": 5,
-                "p_facet_keys": None,
-                "p_candidate_count": None,
-                "p_rrf_k": 60,
-                "p_vector_weight": 1.0,
-                "p_text_weight": 1.0,
-                "p_fts_config": "english",
-                "p_min_vector_similarity": None,
-                "p_allowed_categories": ["system"],
-            },
-        )
-
     def test_client_search_forwards_category_and_scope(self):
         mock_provider = MagicMock()
         mock_retrieval = MagicMock()
 
-        from supabase_easy_rag.config import EasyRagConfig, ProviderConfig
-
         mock_config = EasyRagConfig(
             supabase_url="https://example.supabase.co",
-            supabase_service_role_key="srv-key",
-            supabase_anon_key="anon-key-123",
-            knowledgebase_access_token="",
+            supabase_anon_key="sb_publishable_123",
             schema_name="knowledgebase",
-            embedding=ProviderConfig("dummy", "m", None, "k"),
-            chat_nano=ProviderConfig("dummy", "m", None, "k"),
-            chat_mini=ProviderConfig("dummy", "m", None, "k"),
-            azure_nano=ProviderConfig("dummy", "m", None, "k"),
-            azure_mini=ProviderConfig("dummy", "m", None, "k"),
-            azure_embedding=ProviderConfig("dummy", "m", None, "k"),
-            embedding_model="m",
-            embedding_dim=1536,
-            batch_size=10,
-            default_match_count=5,
-            use_rls=True,
-            enable_chunking=True,
-            chunk_size=500,
-            chunk_overlap=50,
-            openai_api_key="",
-            openai_endpoint=None,
-            openai_api_version=None,
         )
 
         client = EasyRagClient(
             supabase_url="https://example.supabase.co",
-            supabase_key="anon-key-123",
+            supabase_key="sb_publishable_123",
             embedding_provider=mock_provider,
             config=mock_config,
             tenant_id=self.tenant_id,
             scope_id=self.scope_id,
             include_global=False,
-            use_rls=True,
         )
         client.retrieval = mock_retrieval
 
@@ -140,7 +84,6 @@ class TestCategoryAndTokenIsolation(unittest.TestCase):
             match_count=5,
             facet_keys=None,
             min_vector_similarity=None,
-            use_rls=True,
             expand_context=None,
             tenant_id=self.tenant_id,
             scope_id=self.scope_id,
@@ -148,6 +91,60 @@ class TestCategoryAndTokenIsolation(unittest.TestCase):
             allowed_categories=["guides"],
             model_name=None,
         )
+
+    def test_token_mode_routes_to_by_token_rpcs_and_safe_context_expansion(self):
+        mock_postgrest = MagicMock()
+        mock_rpc = MagicMock()
+        mock_postgrest.schema.return_value.rpc.return_value = mock_rpc
+        mock_rpc.execute.side_effect = [
+            MagicMock(
+                data=[
+                    {
+                        "chunk_id": "c1",
+                        "document_id": "doc-1",
+                        "document_title": "Guide",
+                        "section_title": "Intro",
+                        "section_id": "sec-1",
+                        "chunk_text": "Part 1",
+                        "hybrid_score": 0.9,
+                    }
+                ]
+            ),
+            MagicMock(
+                data=[
+                    {"document_id": "doc-1", "section_id": "sec-1", "chunk_index": 0, "content": "Part 1"},
+                    {"document_id": "doc-1", "section_id": "sec-1", "chunk_index": 1, "content": "Part 2"},
+                ]
+            ),
+        ]
+        mock_provider = MagicMock()
+        mock_provider.embed_query.return_value = [0.1, 0.2]
+
+        engine = RetrievalEngine(postgrest_client=mock_postgrest, embedding_provider=mock_provider)
+        results = engine.search_hybrid(
+            query="guide",
+            kb_token="kb_live_token123",
+            expand_context="section",
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].expanded_text, "Part 1\n\nPart 2")
+        mock_postgrest.schema.return_value.table.assert_not_called()
+        calls = [c[0][0] for c in mock_postgrest.schema.return_value.rpc.call_args_list]
+        self.assertEqual(calls, ["search_chunks_hybrid_by_token", "expand_chunk_context_by_token"])
+
+    def test_client_for_token_and_for_user_isolation(self):
+        base = EasyRagClient(
+            supabase_url="https://example.supabase.co",
+            supabase_key="sb_publishable_123",
+        )
+        tok_client = base.for_token("kb_live_external_abc")
+        self.assertEqual(tok_client.kb_token, "kb_live_external_abc")
+        self.assertIsNone(tok_client.user_jwt)
+
+        user_client = tok_client.for_user("header.payload.sig")
+        self.assertIsNone(user_client.kb_token)
+        self.assertEqual(user_client.user_jwt, "header.payload.sig")
 
 
 if __name__ == "__main__":

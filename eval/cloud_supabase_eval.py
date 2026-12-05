@@ -273,7 +273,7 @@ def run_cloud_eval(output_dir: Path = Path("eval/output")) -> Dict[str, Any]:
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.match_chunks_by_embedding(
+                FROM knowledgebase.match_chunks_by_embedding_by_token(
                     p_kb_token := '{token_val}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
@@ -285,7 +285,7 @@ def run_cloud_eval(output_dir: Path = Path("eval/output")) -> Dict[str, Any]:
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.search_chunks_full_text(
+                FROM knowledgebase.search_chunks_full_text_by_token(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_match_count := 10,
@@ -297,7 +297,7 @@ def run_cloud_eval(output_dir: Path = Path("eval/output")) -> Dict[str, Any]:
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.search_chunks_hybrid(
+                FROM knowledgebase.search_chunks_hybrid_by_token(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_query_embedding := '{q_vec_lit}'::vector,
@@ -449,7 +449,7 @@ def run_cloud_eval(output_dir: Path = Path("eval/output")) -> Dict[str, Any]:
 
     md_content = f"""# Supabase Easy RAG — Live Cloud Supabase Evaluation Report
 
-Comprehensive empirical evaluation conducted against **Live Supabase Cloud Project** (`lnxydoasrkwkjtobfazp`, `eu-north-1`).
+Comprehensive empirical evaluation conducted against **Live Supabase Cloud Project** (`eu-north-1`).
 
 **Generated**: `{full_metrics['timestamp']}`  
 **Environment**: Supabase Cloud PostgreSQL 17.6 + pgvector (`HNSW` cosine index + `GIN` weighted search_vector)  

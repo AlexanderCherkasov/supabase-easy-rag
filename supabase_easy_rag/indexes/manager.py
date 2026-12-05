@@ -33,28 +33,11 @@ def _list_params(tenant_id: str | uuid.UUID | None) -> dict[str, Any]:
     return {"p_tenant_id": clean} if clean is not None else {}
 
 
-def _ensure_params(dimension: int, tenant_id: str | uuid.UUID | None, m: int, ef_construction: int) -> dict[str, Any]:
-    if dimension <= 0:
-        raise ValueError("Dimension must be a positive integer")
-    params: dict[str, Any] = {"p_dimension": dimension, "p_m": m, "p_ef_construction": ef_construction}
-    clean = _sanitize_tenant_id(tenant_id)
-    if clean is not None:
-        params["p_tenant_id"] = clean
-    return params
-
-
-def _drop_params(dimension: int, tenant_id: str | uuid.UUID | None) -> dict[str, Any]:
-    if dimension <= 0:
-        raise ValueError("Dimension must be a positive integer")
-    params: dict[str, Any] = {"p_dimension": dimension}
-    clean = _sanitize_tenant_id(tenant_id)
-    if clean is not None:
-        params["p_tenant_id"] = clean
-    return params
-
-
 class IndexManager:
-    """Management of dynamic vector indexes in PostgreSQL / pgvector."""
+    """Read-only inspection of pgvector HNSW indexes under authenticated RLS.
+
+    Index DDL (`ensure_vector_index` / `drop_vector_index`) is DBA-only via SQL migrations or psql.
+    """
 
     def __init__(self, postgrest_client: SyncPostgrestClient, schema_name: str = "knowledgebase") -> None:
         self.client = postgrest_client
@@ -71,27 +54,9 @@ class IndexManager:
         data = self._call("list_vector_indexes", _list_params(tenant_id), "Failed to list vector indexes")
         return data if isinstance(data, list) else []
 
-    def ensure_vector_index(
-        self, dimension: int, tenant_id: str | uuid.UUID | None = None, m: int = 16, ef_construction: int = 64
-    ) -> str:
-        data = self._call(
-            "ensure_vector_index",
-            _ensure_params(dimension, tenant_id, m, ef_construction),
-            f"Failed to ensure vector index for dimension {dimension}",
-        )
-        return str(data if data is not None else "")
-
-    def drop_vector_index(self, dimension: int, tenant_id: str | uuid.UUID | None = None) -> str:
-        data = self._call(
-            "drop_vector_index",
-            _drop_params(dimension, tenant_id),
-            f"Failed to drop vector index for dimension {dimension}",
-        )
-        return str(data if data is not None else "")
-
 
 class AsyncIndexManager:
-    """Async management of dynamic vector indexes in PostgreSQL / pgvector."""
+    """Async read-only inspection of pgvector HNSW indexes under authenticated RLS."""
 
     def __init__(self, postgrest_client: AsyncPostgrestClient, schema_name: str = "knowledgebase") -> None:
         self.client = postgrest_client
@@ -107,21 +72,3 @@ class AsyncIndexManager:
     async def list_vector_indexes(self, tenant_id: str | uuid.UUID | None = None) -> list[dict[str, Any]]:
         data = await self._call("list_vector_indexes", _list_params(tenant_id), "Failed to list vector indexes")
         return data if isinstance(data, list) else []
-
-    async def ensure_vector_index(
-        self, dimension: int, tenant_id: str | uuid.UUID | None = None, m: int = 16, ef_construction: int = 64
-    ) -> str:
-        data = await self._call(
-            "ensure_vector_index",
-            _ensure_params(dimension, tenant_id, m, ef_construction),
-            f"Failed to ensure vector index for dimension {dimension}",
-        )
-        return str(data if data is not None else "")
-
-    async def drop_vector_index(self, dimension: int, tenant_id: str | uuid.UUID | None = None) -> str:
-        data = await self._call(
-            "drop_vector_index",
-            _drop_params(dimension, tenant_id),
-            f"Failed to drop vector index for dimension {dimension}",
-        )
-        return str(data if data is not None else "")

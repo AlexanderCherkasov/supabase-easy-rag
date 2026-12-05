@@ -62,3 +62,6 @@ eval/*.log
 # Local model weights
 models/
 
+# Local downloaded evaluation corpora
+eval/corpora/tydiqa_full_corpus/
+

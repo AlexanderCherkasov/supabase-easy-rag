@@ -36,8 +36,7 @@ Apply `01_schema.sql` and `02_functions.sql` in the Supabase SQL Editor.
 
 ```env
 SUPABASE_URL="https://your-project.supabase.co"
-SUPABASE_SERVICE_ROLE_KEY="your-service-role-key"
-SUPABASE_ANON_KEY="your-anon-key"
+SUPABASE_PUBLISHABLE_KEY="sb_publishable_..."  # or SUPABASE_ANON_KEY (service_role is strictly rejected)
 
 # Embedding Provider (OpenAI or Azure OpenAI)
 OPENAI_API_KEY="sk-..."
@@ -234,21 +233,35 @@ POSTGRES_URL="postgresql://postgres:postgres@localhost:5432/postgres" pytest tes
 # Export migration files
 easy-rag init-sql --output ./migrations
 
-# Sync directory of documents
-easy-rag sync ./docs --workers 8
+# Sync directory of documents under RLS (uses --user-jwt or SUPABASE_USER_JWT)
+easy-rag sync ./docs --user-jwt "<SUPABASE_USER_JWT>"
 
-# Execute test query with diagnostics & optional model filter
-easy-rag query "What is distributed erasure coding?" --mode hybrid --count 5 --model "Qwen/Qwen3-Embedding-0.6B"
+# Execute test query under RLS (--user-jwt) or scoped static API token (--kb-token)
+easy-rag query "What is distributed erasure coding?" --user-jwt "<SUPABASE_USER_JWT>" --mode hybrid --count 5
+easy-rag query "What is distributed erasure coding?" --kb-token "kb_live_..." --mode hybrid --count 5
 
-# Manage dynamic vector indexes
-easy-rag list-indexes [--tenant-id <UUID>]
-easy-rag ensure-index 1024 [--m 16] [--ef-construction 64]
-easy-rag drop-index 768
+# Manage scoped static API tokens via KB-admin RPCs (requires app_metadata.is_kb_admin=true; ZERO service_role)
+easy-rag create-token "External Partner Agent" --user-jwt "<KB_ADMIN_JWT>" --tenant-id <UUID> --allowed-category guides
+easy-rag list-tokens --user-jwt "<KB_ADMIN_JWT>"
+easy-rag revoke-token "External Partner Agent" --user-jwt "<KB_ADMIN_JWT>"
 
-# Manage backend API access tokens
-easy-rag create-token "Production Ingestion Worker"
-easy-rag list-tokens
+# Inspect active partial HNSW vector indexes (read-only under authenticated RLS)
+easy-rag list-indexes --user-jwt "<SUPABASE_USER_JWT>" [--tenant-id <UUID>]
 ```
+
+### Zero-`service_role` Security Model (RLS + Scoped API Tokens)
+
+`supabase-easy-rag` has **zero `service_role` privileges** on the `knowledgebase` schema and rejects `service_role` / `sb_secret_*` keys at the SDK boundary. It supports two least-privilege access modes using only `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY`:
+
+1. **End-user RLS (`user_jwt` -> `*_rls` RPCs):**
+   - **Global KB read entitlement by scope**: define `api.can_read_global_scope(p_scope_id UUID) RETURNS BOOLEAN`.
+   - **Global KB read entitlement by category**: define `api.can_read_global_category(p_category TEXT) RETURNS BOOLEAN`.
+   - **Global KB admin ingestion**: grant an admin Supabase Auth user `app_metadata.is_kb_admin = true` or define `api.can_write_global_scope(p_scope_id UUID) RETURNS BOOLEAN`.
+2. **Scoped Static API Tokens (`kb_token` -> `*_by_token` RPCs) for external integrations / headless agents:**
+   - Caller sends only `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` + `p_kb_token` (`kb_live_...`) to narrow `SECURITY DEFINER` RPCs (`search_chunks_hybrid_by_token`, `match_chunks_by_embedding_by_token`, `search_chunks_full_text_by_token`, `get_navigation_facets_by_token`, `expand_chunk_context_by_token`).
+   - `knowledgebase.access_tokens` is completely locked down from `anon`, `authenticated`, and `service_role`; only SHA-256 hashes are stored, and tokens are hard-locked to their `tenant_id`, `scope_id`, `include_global`, and `allowed_categories`.
+   - Tokens are created, listed, and revoked exclusively via KB-admin RPCs (`create_access_token`, `list_access_tokens`, `revoke_access_token`) by users with `app_metadata.is_kb_admin = true` (or optional `api.can_manage_kb_tokens()`).
+3. **Index DDL**: `knowledgebase.ensure_vector_index` / `drop_vector_index` are DBA-only (`postgres` / `supabase_admin` via SQL migrations or `psql`).
 
 ---
 

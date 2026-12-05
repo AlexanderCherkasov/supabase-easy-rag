@@ -1,6 +1,6 @@
 # Supabase Easy RAG — Live Cloud Supabase Evaluation Report
 
-Comprehensive empirical evaluation conducted against **Live Supabase Cloud Project** (`lnxydoasrkwkjtobfazp`, `eu-north-1`).
+Comprehensive empirical evaluation conducted against **Live Supabase Cloud Project** (`eu-north-1`).
 
 **Generated**: `2026-08-20 14:01:40`  
 **Environment**: Supabase Cloud PostgreSQL 17.6 + pgvector (`HNSW` cosine index + `GIN` weighted search_vector)  

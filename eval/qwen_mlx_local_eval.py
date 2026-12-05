@@ -243,7 +243,7 @@ def run_qwen_benchmark(
             if mode == "vector":
                 sql = f"""
                 SELECT (metadata->>'document_key')::text, chunk_text
-                FROM knowledgebase.match_chunks_by_embedding(
+                FROM knowledgebase.match_chunks_by_embedding_by_token(
                     p_kb_token := '{token_val}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
@@ -255,7 +255,7 @@ def run_qwen_benchmark(
             elif mode == "fts":
                 sql = f"""
                 SELECT (metadata->>'document_key')::text, chunk_text
-                FROM knowledgebase.search_chunks_full_text(
+                FROM knowledgebase.search_chunks_full_text_by_token(
                     p_kb_token := '{token_val}',
                     p_query := '{clean_q_text}',
                     p_match_count := 10,
@@ -266,7 +266,7 @@ def run_qwen_benchmark(
             else:  # hybrid
                 sql = f"""
                 SELECT (metadata->>'document_key')::text, chunk_text
-                FROM knowledgebase.search_chunks_hybrid(
+                FROM knowledgebase.search_chunks_hybrid_by_token(
                     p_kb_token := '{token_val}',
                     p_query := '{clean_q_text}',
                     p_query_embedding := '{q_vec_lit}'::vector,

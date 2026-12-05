@@ -1,7 +1,7 @@
 -- ============================================================================
--- Supabase Easy RAG: Database Schema
--- Enables pgvector extension, isolated schema, tables, indexes & token security
--- Implements Fine-Grained Access Control via RLS (see Supabase RAG with Permissions)
+-- Supabase Easy RAG: Database Schema (RLS-Only, Zero service_role)
+-- Enables pgvector extension, isolated schema, tables, indexes & RLS security
+-- Implements Fine-Grained Access Control via Postgres RLS + Supabase Auth JWT
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -115,23 +115,27 @@ CREATE TABLE IF NOT EXISTS knowledgebase.ingestion_runs (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 7. Access Tokens Table (Granular RAG authentication for service_role / machine-to-machine)
--- For end-user RLS use auth.uid() directly; tokens remain for backend jobs & legacy.
+-- 7. Scoped Static API Tokens Table (for headless agents / external integrations; ZERO service_role)
+-- Direct table access is completely revoked from anon, authenticated, and service_role.
+-- Managed exclusively via is_kb_admin() RPCs; verified via SHA-256 in *_by_token RPCs.
 CREATE TABLE IF NOT EXISTS knowledgebase.access_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     token_name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
-    -- NULL is a global token; non-NULL restricts token RPCs to this tenant's documents.
     tenant_id UUID,
+    scope_id UUID,
+    include_global BOOLEAN NOT NULL DEFAULT TRUE,
+    allowed_categories TEXT[],
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     expires_at TIMESTAMPTZ,
     last_used_at TIMESTAMPTZ,
+    created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 8. Access Token Audit Logs Table
+-- 8. Access Token Audit Logs Table (locked down; written only by SECURITY DEFINER RPCs)
 CREATE TABLE IF NOT EXISTS knowledgebase.access_token_audit (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     access_token_id UUID REFERENCES knowledgebase.access_tokens(id) ON DELETE SET NULL,
@@ -284,7 +288,6 @@ BEFORE INSERT OR UPDATE
 ON knowledgebase.chunks
 FOR EACH ROW EXECUTE FUNCTION knowledgebase.chunks_search_vector_trigger();
 
-
 DROP TRIGGER IF EXISTS trigger_kb_documents_title_update ON knowledgebase.documents;
 CREATE TRIGGER trigger_kb_documents_title_update
 AFTER UPDATE OF title ON knowledgebase.documents
@@ -297,7 +300,7 @@ FOR EACH ROW EXECUTE FUNCTION knowledgebase.sections_heading_update_trigger();
 
 -- ============================================================================
 -- Row Level Security (RLS) - Fine-Grained Access Control for RAG
--- Based on https://supabase.com/docs/guides/ai/rag-with-permissions
+-- Strict RLS-Only: Zero service_role grants; all API access runs as authenticated.
 -- ============================================================================
 
 ALTER TABLE knowledgebase.documents ENABLE ROW LEVEL SECURITY;
@@ -310,26 +313,67 @@ ALTER TABLE knowledgebase.ingestion_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE knowledgebase.access_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE knowledgebase.access_token_audit ENABLE ROW LEVEL SECURITY;
 
--- Grants: schema usage
-GRANT USAGE ON SCHEMA knowledgebase TO authenticated;
-GRANT USAGE ON SCHEMA knowledgebase TO service_role;
-GRANT USAGE ON SCHEMA knowledgebase TO anon;
+-- Grants: zero service_role; anon gets ONLY schema USAGE to invoke *_by_token RPCs (zero table access).
+REVOKE ALL ON SCHEMA knowledgebase FROM PUBLIC, anon;
+REVOKE ALL ON ALL TABLES IN SCHEMA knowledgebase FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA knowledgebase FROM PUBLIC, anon, authenticated;
 
--- Grants: service_role bypasses RLS - full access for backend ingestion & token RPCs
-GRANT ALL ON ALL TABLES IN SCHEMA knowledgebase TO service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA knowledgebase TO service_role;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        REVOKE ALL ON ALL TABLES IN SCHEMA knowledgebase FROM service_role;
+        REVOKE ALL ON ALL SEQUENCES IN SCHEMA knowledgebase FROM service_role;
+        REVOKE ALL ON SCHEMA knowledgebase FROM service_role;
+    END IF;
+END $$;
 
--- Grants: authenticated gets access to documents, sections, chunks, facets & ingestion runs via RLS
-REVOKE ALL ON ALL TABLES IN SCHEMA knowledgebase FROM anon;
-REVOKE ALL ON ALL TABLES IN SCHEMA knowledgebase FROM authenticated;
+GRANT USAGE ON SCHEMA knowledgebase TO authenticated, anon;
+
+-- Helper: check whether the caller is a KB admin (DBA, app_metadata.is_kb_admin, or optional app hook)
+CREATE OR REPLACE FUNCTION knowledgebase.is_kb_admin()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_role TEXT;
+    v_allowed BOOLEAN;
+BEGIN
+    v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+    IF v_role IN ('postgres', 'supabase_admin') THEN
+        RETURN TRUE;
+    END IF;
+
+    IF auth.uid() IS NULL THEN
+        RETURN FALSE;
+    END IF;
+
+    IF (auth.jwt() -> 'app_metadata' ->> 'is_kb_admin')::boolean IS TRUE THEN
+        RETURN TRUE;
+    END IF;
+
+    IF to_regprocedure('api.can_manage_kb_tokens()') IS NOT NULL THEN
+        BEGIN
+            EXECUTE 'SELECT api.can_manage_kb_tokens()' INTO v_allowed;
+            RETURN COALESCE(v_allowed, FALSE);
+        EXCEPTION WHEN OTHERS THEN
+            RETURN FALSE;
+        END;
+    END IF;
+
+    RETURN FALSE;
+END;
+$$;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON knowledgebase.documents TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON knowledgebase.document_owners TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON knowledgebase.document_sections TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON knowledgebase.chunks TO authenticated;
+GRANT SELECT, INSERT, UPDATE ON knowledgebase.facets TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON knowledgebase.document_facets TO authenticated;
-GRANT SELECT, INSERT, UPDATE ON knowledgebase.ingestion_runs TO authenticated;
-GRANT SELECT ON knowledgebase.facets TO authenticated, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON knowledgebase.ingestion_runs TO authenticated;
 
 -- Helper Functions for Fine-Grained Access & Multitenancy Integration
 CREATE OR REPLACE FUNCTION knowledgebase.can_read_document_row(
@@ -351,8 +395,9 @@ DECLARE
     v_scope_ids UUID[];
     v_has_access BOOLEAN;
 BEGIN
+    -- Only direct DB superuser/DBA roles bypass RLS (never service_role or JWT claims).
     v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
-    IF v_role IN ('postgres', 'supabase_admin', 'service_role') THEN
+    IF v_role IN ('postgres', 'supabase_admin') THEN
         RETURN TRUE;
     END IF;
 
@@ -364,9 +409,10 @@ BEGIN
     v_scope_ids := CASE WHEN p_scope_id IS NULL THEN NULL ELSE ARRAY[p_scope_id] END;
 
     -- System Category Isolation:
-    -- System documents are restricted to service_role, explicit system claim, or RBAC permission.
+    -- Restricted to explicit app_metadata claim (is_system_agent / is_kb_admin) or RBAC permission.
     IF p_top_level_category = 'system' THEN
-        IF (auth.jwt() -> 'app_metadata' ->> 'is_system_agent')::boolean IS TRUE THEN
+        IF (auth.jwt() -> 'app_metadata' ->> 'is_system_agent')::boolean IS TRUE
+           OR (auth.jwt() -> 'app_metadata' ->> 'is_kb_admin')::boolean IS TRUE THEN
             RETURN TRUE;
         END IF;
         IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL AND p_tenant_id IS NOT NULL THEN
@@ -384,13 +430,30 @@ BEGIN
 
     -- Global Scope (tenant_id IS NULL):
     IF p_tenant_id IS NULL THEN
-        -- Scoped global/platform documents (e.g. licensed catalog templates) may delegate
+        -- Platform KB admins can always read global documents they manage (e.g. during RLS sync/upsert).
+        IF (auth.jwt() -> 'app_metadata' ->> 'is_kb_admin')::boolean IS TRUE THEN
+            RETURN TRUE;
+        END IF;
+
+        -- Scoped global/platform documents (e.g. licensed catalog templates) delegate
         -- entitlement checks to an optional application-owned api.can_read_global_scope(uuid).
         IF p_scope_id IS NOT NULL AND to_regprocedure('api.can_read_global_scope(uuid)') IS NOT NULL THEN
             BEGIN
                 EXECUTE 'SELECT api.can_read_global_scope($1)'
                 INTO v_has_access
                 USING p_scope_id;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        END IF;
+
+        -- Category-level global entitlement hook (e.g. tier/plan gating for global KB categories).
+        IF p_top_level_category IS NOT NULL AND to_regprocedure('api.can_read_global_category(text)') IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.can_read_global_category($1)'
+                INTO v_has_access
+                USING p_top_level_category;
                 RETURN COALESCE(v_has_access, FALSE);
             EXCEPTION WHEN OTHERS THEN
                 RETURN FALSE;
@@ -408,7 +471,6 @@ BEGIN
     END IF;
 
     -- Tenant Scope with supabase-multitenancy (strictly fail-closed on error):
-    -- Project/Scope document access: all readers and editors assigned to a scope share the corpus.
     IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL THEN
         BEGIN
             EXECUTE 'SELECT api.has_access($1, ''knowledgebase.read'', $2, ''own'') OR api.has_access($1, ''documents.read'', $2, ''own'')'
@@ -460,8 +522,9 @@ DECLARE
     v_scope_ids UUID[];
     v_has_access BOOLEAN;
 BEGIN
+    -- Only direct DB superuser/DBA roles bypass RLS (never service_role or JWT claims).
     v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
-    IF v_role IN ('postgres', 'supabase_admin', 'service_role') THEN
+    IF v_role IN ('postgres', 'supabase_admin') THEN
         RETURN TRUE;
     END IF;
 
@@ -470,15 +533,27 @@ BEGIN
         RETURN FALSE;
     END IF;
 
-    -- Regular users cannot modify system category documents
+    v_scope_ids := CASE WHEN p_scope_id IS NULL THEN NULL ELSE ARRAY[p_scope_id] END;
+
+    -- System category documents: only KB admins (app_metadata.is_kb_admin) or explicit RBAC permission
     IF p_top_level_category = 'system' THEN
+        IF (auth.jwt() -> 'app_metadata' ->> 'is_kb_admin')::boolean IS TRUE THEN
+            RETURN TRUE;
+        END IF;
+        IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL AND p_tenant_id IS NOT NULL THEN
+            BEGIN
+                EXECUTE 'SELECT api.has_access($1, $2, $3, ''own'')'
+                INTO v_has_access
+                USING p_tenant_id, 'knowledgebase.system.write', v_scope_ids;
+                RETURN COALESCE(v_has_access, FALSE);
+            EXCEPTION WHEN OTHERS THEN
+                RETURN FALSE;
+            END;
+        END IF;
         RETURN FALSE;
     END IF;
 
-    v_scope_ids := CASE WHEN p_scope_id IS NULL THEN NULL ELSE ARRAY[p_scope_id] END;
-
     -- Tenant Scope with supabase-multitenancy (strictly fail-closed on error):
-    -- Project/Scope document access: editors in the same scope share corpus write access.
     IF p_tenant_id IS NOT NULL THEN
         IF to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL THEN
             BEGIN
@@ -511,7 +586,24 @@ BEGIN
     END IF;
 
     -- Global Scope (tenant_id IS NULL):
-    -- In multitenant environments, global documents are read-only for regular users.
+    -- 1. Platform KB admin (Supabase Auth app_metadata.is_kb_admin = true) can manage global KB under RLS.
+    IF (auth.jwt() -> 'app_metadata' ->> 'is_kb_admin')::boolean IS TRUE THEN
+        RETURN TRUE;
+    END IF;
+
+    -- 2. Optional application-owned entitlement hook for global KB writes.
+    IF to_regprocedure('api.can_write_global_scope(uuid)') IS NOT NULL THEN
+        BEGIN
+            EXECUTE 'SELECT api.can_write_global_scope($1)'
+            INTO v_has_access
+            USING p_scope_id;
+            RETURN COALESCE(v_has_access, FALSE);
+        EXCEPTION WHEN OTHERS THEN
+            RETURN FALSE;
+        END;
+    END IF;
+
+    -- 3. In multitenant environments, global documents are read-only for regular users.
     IF to_regprocedure('api.access_level(uuid, text, uuid[])') IS NOT NULL
        OR to_regprocedure('api.has_access(uuid, text, uuid[], text)') IS NOT NULL THEN
         RETURN FALSE;
@@ -570,11 +662,11 @@ AS $$
     ), FALSE);
 $$;
 
-GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document_row(UUID, UUID, UUID, TEXT, UUID) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document_row(UUID, UUID, UUID, TEXT, UUID) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_insert_document(UUID, UUID, UUID, TEXT) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document(UUID) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document(UUID) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document_row(UUID, UUID, UUID, TEXT, UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document_row(UUID, UUID, UUID, TEXT, UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_insert_document(UUID, UUID, UUID, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document(UUID) TO authenticated;
 
 -- Policy: documents
 DROP POLICY IF EXISTS "Users can query their own documents" ON knowledgebase.documents;
@@ -608,8 +700,18 @@ USING (knowledgebase.can_write_document_row(tenant_id, scope_id, owner_id, top_l
 DROP POLICY IF EXISTS "Users can query document_owners" ON knowledgebase.document_owners;
 CREATE POLICY "Users can query document_owners"
 ON knowledgebase.document_owners FOR SELECT TO authenticated USING (
-    owner_id = auth.uid()
+    owner_id = auth.uid() OR knowledgebase.can_read_document(document_id)
 );
+
+DROP POLICY IF EXISTS "document_owners_insert_scoped" ON knowledgebase.document_owners;
+CREATE POLICY "document_owners_insert_scoped"
+ON knowledgebase.document_owners FOR INSERT TO authenticated
+WITH CHECK (knowledgebase.can_write_document(document_id));
+
+DROP POLICY IF EXISTS "document_owners_delete_scoped" ON knowledgebase.document_owners;
+CREATE POLICY "document_owners_delete_scoped"
+ON knowledgebase.document_owners FOR DELETE TO authenticated
+USING (knowledgebase.can_write_document(document_id));
 
 -- Policy: document_sections
 DROP POLICY IF EXISTS "Users can query their own document sections" ON knowledgebase.document_sections;
@@ -657,10 +759,22 @@ CREATE POLICY "chunks_delete_scoped"
 ON knowledgebase.chunks FOR DELETE TO authenticated
 USING (knowledgebase.can_write_document(document_id));
 
--- Facets: public read
+-- Facets: authenticated read + upsert during RLS ingestion
 DROP POLICY IF EXISTS "Anyone can read facets" ON knowledgebase.facets;
-CREATE POLICY "Anyone can read facets"
-ON knowledgebase.facets FOR SELECT TO authenticated, anon USING (true);
+DROP POLICY IF EXISTS "facets_select_authenticated" ON knowledgebase.facets;
+CREATE POLICY "facets_select_authenticated"
+ON knowledgebase.facets FOR SELECT TO authenticated USING (true);
+
+DROP POLICY IF EXISTS "facets_insert_authenticated" ON knowledgebase.facets;
+CREATE POLICY "facets_insert_authenticated"
+ON knowledgebase.facets FOR INSERT TO authenticated
+WITH CHECK (auth.uid() IS NOT NULL);
+
+DROP POLICY IF EXISTS "facets_update_authenticated" ON knowledgebase.facets;
+CREATE POLICY "facets_update_authenticated"
+ON knowledgebase.facets FOR UPDATE TO authenticated
+USING (auth.uid() IS NOT NULL)
+WITH CHECK (auth.uid() IS NOT NULL);
 
 -- Document Facets: restricted via document access
 DROP POLICY IF EXISTS "Users can query their own document facets" ON knowledgebase.document_facets;
@@ -685,10 +799,9 @@ CREATE POLICY "document_facets_delete_scoped"
 ON knowledgebase.document_facets FOR DELETE TO authenticated
 USING (knowledgebase.can_write_document(document_id));
 
--- Ingestion Runs: authenticated users manage their own runs
+-- Ingestion Runs: authenticated users strictly manage their own runs
 DROP POLICY IF EXISTS "ingestion_runs_scoped" ON knowledgebase.ingestion_runs;
 CREATE POLICY "ingestion_runs_scoped"
 ON knowledgebase.ingestion_runs FOR ALL TO authenticated
-USING (user_id = auth.uid() OR user_id IS NULL)
-WITH CHECK (user_id = auth.uid() OR user_id IS NULL);
-
+USING (user_id = auth.uid())
+WITH CHECK (user_id = auth.uid());

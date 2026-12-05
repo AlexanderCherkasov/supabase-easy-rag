@@ -71,7 +71,6 @@ class TestMultitenancyScopedIngestion(unittest.TestCase):
             tenant_id=self.tenant_id,
             scope_id=self.scope_id,
             include_global=True,
-            use_rls=True,
         )
 
         self.assertEqual(client.tenant_id, self.tenant_id)
@@ -104,7 +103,7 @@ class TestMultitenancyScopedIngestion(unittest.TestCase):
             repo_root
             / "supabase"
             / "migrations"
-            / "20261126000006_fix_org_multitenancy_rls_and_fks.sql"
+            / "20261205000001_knowledgebase_schema.sql"
         ).read_text(encoding="utf-8")
 
         self.assertNotIn("tenant_id UUID REFERENCES auth.users(id)", schema_sql)

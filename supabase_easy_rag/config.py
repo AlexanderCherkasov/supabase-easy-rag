@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -17,10 +17,10 @@ def _load_env() -> None:
 
 @dataclass(frozen=True)
 class ProviderConfig:
-    provider: str
-    model: str
-    endpoint: str | None
-    api_key: str
+    provider: str = "openai_like"
+    model: str = ""
+    endpoint: str | None = None
+    api_key: str = ""
     api_version: str | None = None
 
 
@@ -29,28 +29,27 @@ AzureConfig = ProviderConfig
 
 @dataclass(frozen=True)
 class EasyRagConfig:
-    supabase_url: str
-    supabase_service_role_key: str
-    supabase_anon_key: str
-    knowledgebase_access_token: str
-    schema_name: str
-    embedding: ProviderConfig
-    chat_nano: ProviderConfig
-    chat_mini: ProviderConfig
-    azure_nano: ProviderConfig
-    azure_mini: ProviderConfig
-    azure_embedding: ProviderConfig
-    embedding_model: str
-    embedding_dim: int
-    batch_size: int
-    default_match_count: int
-    use_rls: bool
-    enable_chunking: bool
-    chunk_size: int
-    chunk_overlap: int
-    openai_api_key: str
-    openai_endpoint: str | None
-    openai_api_version: str | None
+    """RLS-only configuration for supabase-easy-rag (zero service_role support)."""
+
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    schema_name: str = "knowledgebase"
+    embedding: ProviderConfig = field(default_factory=ProviderConfig)
+    chat_nano: ProviderConfig = field(default_factory=ProviderConfig)
+    chat_mini: ProviderConfig = field(default_factory=ProviderConfig)
+    azure_nano: ProviderConfig = field(default_factory=ProviderConfig)
+    azure_mini: ProviderConfig = field(default_factory=ProviderConfig)
+    azure_embedding: ProviderConfig = field(default_factory=ProviderConfig)
+    embedding_model: str = "text-embedding-3-large"
+    embedding_dim: int = 1536
+    batch_size: int = 20
+    default_match_count: int = 5
+    enable_chunking: bool = True
+    chunk_size: int = 800
+    chunk_overlap: int = 100
+    openai_api_key: str = ""
+    openai_endpoint: str | None = None
+    openai_api_version: str | None = None
     fts_config: str = "english"
     rrf_k: int = 60
     vector_weight: float = 1.0
@@ -60,14 +59,15 @@ class EasyRagConfig:
     tenant_id: str | None = None
     scope_id: str | None = None
     include_global: bool = True
+    user_jwt: str | None = None
+    knowledgebase_access_token: str = ""
 
     @classmethod
     def from_env(cls) -> EasyRagConfig:
         _load_env()
-        use_rls_raw = os.getenv("KNOWLEDGEBASE_USE_RLS", os.getenv("USE_RLS", "false"))
         enable_chunking_raw = os.getenv("KNOWLEDGEBASE_ENABLE_CHUNKING", os.getenv("ENABLE_CHUNKING", "true"))
-        service_key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
         anon_key = os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY") or ""
+        user_jwt = os.getenv("SUPABASE_USER_JWT") or os.getenv("SUPABASE_ACCESS_TOKEN") or None
 
         # --- Simplified: LLM_* is primary, fallback to AZURE_*/KNOWLEDGEBASE_* for compat ---
         llm_endpoint = (
@@ -91,18 +91,58 @@ class EasyRagConfig:
             or os.getenv("AZURE_OPENAI_DEPLOYMENT_NANO")
             or "gpt-5.4-nano"
         )
-        llm_mini_model = os.getenv("LLM_MINI_MODEL") or os.getenv("KNOWLEDGEBASE_CHAT_MODEL_MINI") or os.getenv("AZURE_OPENAI_DEPLOYMENT_MINI") or (llm_model.replace("nano", "mini") if "nano" in llm_model else llm_model)
-        llm_version = os.getenv("AZURE_OPENAI_API_VERSION_NANO") or os.getenv("AZURE_OPENAI_API_VERSION", "2024-02-15-preview")
+        llm_mini_model = (
+            os.getenv("LLM_MINI_MODEL")
+            or os.getenv("KNOWLEDGEBASE_CHAT_MODEL_MINI")
+            or os.getenv("AZURE_OPENAI_DEPLOYMENT_MINI")
+            or (llm_model.replace("nano", "mini") if "nano" in llm_model else llm_model)
+        )
+        llm_version = os.getenv("AZURE_OPENAI_API_VERSION_NANO") or os.getenv(
+            "AZURE_OPENAI_API_VERSION", "2024-02-15-preview"
+        )
 
-        chat_nano = ProviderConfig(provider="azure" if llm_endpoint and "azure" in llm_endpoint else "openai_like", model=llm_model, endpoint=llm_endpoint, api_key=llm_key, api_version=llm_version)
-        chat_mini = ProviderConfig(provider=chat_nano.provider, model=llm_mini_model, endpoint=llm_endpoint, api_key=llm_key, api_version=llm_version)
+        chat_nano = ProviderConfig(
+            provider="azure" if llm_endpoint and "azure" in llm_endpoint else "openai_like",
+            model=llm_model,
+            endpoint=llm_endpoint,
+            api_key=llm_key,
+            api_version=llm_version,
+        )
+        chat_mini = ProviderConfig(
+            provider=chat_nano.provider,
+            model=llm_mini_model,
+            endpoint=llm_endpoint,
+            api_key=llm_key,
+            api_version=llm_version,
+        )
 
         # Embedding: re-use LLM endpoint/key if not set separately
-        emb_model = os.getenv("EMBEDDING_MODEL") or os.getenv("KNOWLEDGEBASE_EMBEDDING_MODEL") or os.getenv("AZURE_OPENAI_DEPLOYMENT_EMBEDDING") or "text-embedding-3-large"
-        emb_endpoint = os.getenv("EMBEDDING_ENDPOINT") or os.getenv("KNOWLEDGEBASE_EMBEDDING_ENDPOINT") or os.getenv("AZURE_OPENAI_ENDPOINT_EMBEDDING") or llm_endpoint
-        emb_key = os.getenv("EMBEDDING_API_KEY") or os.getenv("KNOWLEDGEBASE_EMBEDDING_API_KEY") or os.getenv("AZURE_OPENAI_API_KEY_EMBEDDING") or llm_key
+        emb_model = (
+            os.getenv("EMBEDDING_MODEL")
+            or os.getenv("KNOWLEDGEBASE_EMBEDDING_MODEL")
+            or os.getenv("AZURE_OPENAI_DEPLOYMENT_EMBEDDING")
+            or "text-embedding-3-large"
+        )
+        emb_endpoint = (
+            os.getenv("EMBEDDING_ENDPOINT")
+            or os.getenv("KNOWLEDGEBASE_EMBEDDING_ENDPOINT")
+            or os.getenv("AZURE_OPENAI_ENDPOINT_EMBEDDING")
+            or llm_endpoint
+        )
+        emb_key = (
+            os.getenv("EMBEDDING_API_KEY")
+            or os.getenv("KNOWLEDGEBASE_EMBEDDING_API_KEY")
+            or os.getenv("AZURE_OPENAI_API_KEY_EMBEDDING")
+            or llm_key
+        )
         emb_provider = "azure" if emb_endpoint and "azure" in emb_endpoint else "openai_like"
-        embedding = ProviderConfig(provider=emb_provider, model=emb_model, endpoint=emb_endpoint, api_key=emb_key, api_version=llm_version)
+        embedding = ProviderConfig(
+            provider=emb_provider,
+            model=emb_model,
+            endpoint=emb_endpoint,
+            api_key=emb_key,
+            api_version=llm_version,
+        )
 
         cand_count_env = os.getenv("KNOWLEDGEBASE_CANDIDATE_COUNT")
         cand_count = int(cand_count_env) if cand_count_env and cand_count_env.isdigit() else None
@@ -114,9 +154,7 @@ class EasyRagConfig:
 
         return cls(
             supabase_url=os.getenv("SUPABASE_URL", ""),
-            supabase_service_role_key=service_key,
             supabase_anon_key=anon_key,
-            knowledgebase_access_token=os.getenv("KNOWLEDGEBASE_ACCESS_TOKEN", ""),
             schema_name=os.getenv("KNOWLEDGEBASE_SCHEMA", "knowledgebase"),
             embedding=embedding,
             chat_nano=chat_nano,
@@ -128,7 +166,6 @@ class EasyRagConfig:
             embedding_dim=int(os.getenv("KNOWLEDGEBASE_EMBEDDING_DIM", default_dim)),
             batch_size=int(os.getenv("KNOWLEDGEBASE_PROCESS_BATCH_SIZE", "20")),
             default_match_count=int(os.getenv("KNOWLEDGEBASE_DEFAULT_MATCH_COUNT", "5")),
-            use_rls=use_rls_raw.lower() in ("1", "true", "yes", "on"),
             enable_chunking=enable_chunking_raw.lower() in ("1", "true", "yes", "on"),
             chunk_size=int(os.getenv("KNOWLEDGEBASE_CHUNK_SIZE", "800")),
             chunk_overlap=int(os.getenv("KNOWLEDGEBASE_CHUNK_OVERLAP", "100")),
@@ -144,6 +181,8 @@ class EasyRagConfig:
             tenant_id=os.getenv("KNOWLEDGEBASE_TENANT_ID"),
             scope_id=os.getenv("KNOWLEDGEBASE_SCOPE_ID"),
             include_global=os.getenv("KNOWLEDGEBASE_INCLUDE_GLOBAL", "true").lower() in ("1", "true", "yes", "on"),
+            user_jwt=user_jwt,
+            knowledgebase_access_token=os.getenv("KNOWLEDGEBASE_ACCESS_TOKEN", ""),
         )
 
 

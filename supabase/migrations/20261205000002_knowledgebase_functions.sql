@@ -1,22 +1,15 @@
 -- ============================================================================
--- Supabase Easy RAG: PostgreSQL RPC Functions (Zero service_role)
--- Supports TWO zero-service_role auth modes:
---   1) End-user RLS via Supabase Auth JWT (auth.uid()) -> *_rls RPCs
---   2) Scoped Static API Tokens (publishable/anon key + p_kb_token) -> *_by_token RPCs
--- Token management is restricted to KB admins (is_kb_admin() via authenticated JWT).
--- Index DDL (ensure_vector_index / drop_vector_index) is DBA-only (postgres / supabase_admin).
+-- Supabase Easy RAG: RPC functions.
+--
+-- Public search API (5 functions, one signature each, callable by anon and authenticated):
+--   search_hybrid, search_vector, search_fts, get_facets, expand_context
+-- Every function takes an optional p_kb_token:
+--   * token given    -> the token is the principal (user JWT, if any, is ignored);
+--   * no token       -> the Supabase Auth user (JWT) is the principal;
+--   * neither        -> error (a DBA connection is allowed for maintenance).
+-- What the principal may read is decided only by knowledgebase.can_read_document_row().
 -- ============================================================================
 
--- Helper: check if request is RLS-authenticated (auth.uid() exists)
-CREATE OR REPLACE FUNCTION knowledgebase.is_rls_authenticated()
-RETURNS BOOLEAN
-LANGUAGE sql
-STABLE
-AS $$
-    SELECT auth.uid() IS NOT NULL;
-$$;
-
--- Internal Helper: Hash Access Token (SHA-256 hex)
 CREATE OR REPLACE FUNCTION knowledgebase.hash_access_token(p_token TEXT)
 RETURNS TEXT
 LANGUAGE sql
@@ -26,72 +19,52 @@ AS $$
     SELECT encode(sha256(p_token::bytea), 'hex');
 $$;
 
--- Internal Helper: Validate static API token, log audit event, return token scope bounds
-CREATE OR REPLACE FUNCTION knowledgebase._validate_kb_token(p_kb_token TEXT)
-RETURNS TABLE (
-    token_id UUID,
-    tenant_id UUID,
-    scope_id UUID,
-    include_global BOOLEAN,
-    allowed_categories TEXT[],
-    allow_all_tenants BOOLEAN
-)
+-- Establish the principal for the rest of the transaction.
+-- Throttles last_used_at writes (at most once every 5 minutes) and avoids per-SELECT audit writes.
+CREATE OR REPLACE FUNCTION knowledgebase._authorize(p_kb_token TEXT)
+RETURNS VOID
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
 DECLARE
-    v_tok RECORD;
-    v_role TEXT;
+    v_hash TEXT;
+    v_token_id UUID;
+    v_last_used TIMESTAMPTZ;
 BEGIN
-    v_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
-
-    IF p_kb_token IS NULL OR btrim(p_kb_token) = '' THEN
-        INSERT INTO knowledgebase.access_token_audit (access_token_id, event_type, user_id, metadata)
-        VALUES (NULL, 'failed_validation', auth.uid(), jsonb_build_object('reason', 'missing_token', 'actor_role', v_role));
-        RAISE EXCEPTION 'Knowledgebase token is required';
+    IF p_kb_token IS NULL THEN
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+        IF auth.uid() IS NULL AND NOT knowledgebase.is_dba() THEN
+            RAISE EXCEPTION 'Authentication required: sign in or pass p_kb_token'
+                USING ERRCODE = '42501';
+        END IF;
+        RETURN;
     END IF;
 
-    SELECT
-        t.id,
-        t.tenant_id,
-        t.scope_id,
-        t.include_global,
-        t.allowed_categories,
-        COALESCE((t.metadata ->> 'allow_all_tenants')::boolean, FALSE) AS allow_all_tenants
-    INTO v_tok
-    FROM knowledgebase.access_tokens t
-    WHERE t.token_hash = knowledgebase.hash_access_token(p_kb_token)
-      AND t.is_active = TRUE
-      AND (t.expires_at IS NULL OR t.expires_at > NOW())
-    LIMIT 1;
+    v_hash := knowledgebase.hash_access_token(btrim(p_kb_token));
+    SELECT id, last_used_at
+    INTO v_token_id, v_last_used
+    FROM knowledgebase.access_tokens
+    WHERE token_hash = v_hash
+      AND is_active
+      AND (expires_at IS NULL OR expires_at > NOW());
 
-    IF v_tok.id IS NULL THEN
-        INSERT INTO knowledgebase.access_token_audit (access_token_id, event_type, user_id, metadata)
-        VALUES (NULL, 'failed_validation', auth.uid(), jsonb_build_object('reason', 'invalid_token', 'actor_role', v_role));
-        RAISE EXCEPTION 'Invalid knowledgebase token';
+    IF v_token_id IS NULL THEN
+        RAISE EXCEPTION 'Invalid knowledgebase token' USING ERRCODE = '42501';
     END IF;
 
-    UPDATE knowledgebase.access_tokens
-    SET last_used_at = NOW(), updated_at = NOW()
-    WHERE id = v_tok.id;
+    IF v_last_used IS NULL OR v_last_used < NOW() - INTERVAL '5 minutes' THEN
+        UPDATE knowledgebase.access_tokens
+        SET last_used_at = NOW()
+        WHERE id = v_token_id;
+    END IF;
 
-    INSERT INTO knowledgebase.access_token_audit (access_token_id, event_type, user_id, metadata)
-    VALUES (v_tok.id, 'used', auth.uid(), jsonb_build_object('actor_role', v_role));
-
-    token_id := v_tok.id;
-    tenant_id := v_tok.tenant_id;
-    scope_id := v_tok.scope_id;
-    include_global := v_tok.include_global;
-    allowed_categories := v_tok.allowed_categories;
-    allow_all_tenants := v_tok.allow_all_tenants;
-    RETURN NEXT;
+    PERFORM set_config('knowledgebase.token_hash', v_hash, true);
 END;
 $$;
 
-
 -- ============================================================================
--- KB-Admin Token Management RPCs (Zero service_role; requires is_kb_admin())
+-- Token management (KB admins only)
 -- ============================================================================
 CREATE OR REPLACE FUNCTION knowledgebase.create_access_token(
     p_token_name TEXT,
@@ -100,6 +73,7 @@ CREATE OR REPLACE FUNCTION knowledgebase.create_access_token(
     p_include_global BOOLEAN DEFAULT TRUE,
     p_allowed_categories TEXT[] DEFAULT NULL,
     p_expires_at TIMESTAMPTZ DEFAULT NULL,
+    p_all_tenants BOOLEAN DEFAULT FALSE,
     p_metadata JSONB DEFAULT '{}'::jsonb
 )
 RETURNS TABLE (
@@ -107,12 +81,11 @@ RETURNS TABLE (
     token_name TEXT,
     raw_token TEXT,
     tenant_id UUID,
+    all_tenants BOOLEAN,
     scope_id UUID,
     include_global BOOLEAN,
     allowed_categories TEXT[],
-    is_active BOOLEAN,
     expires_at TIMESTAMPTZ,
-    metadata JSONB,
     created_at TIMESTAMPTZ
 )
 LANGUAGE plpgsql
@@ -124,9 +97,8 @@ DECLARE
     v_row knowledgebase.access_tokens%ROWTYPE;
 BEGIN
     IF NOT knowledgebase.is_kb_admin() THEN
-        RAISE EXCEPTION 'Forbidden: KB admin privileges required to create access tokens';
+        RAISE EXCEPTION 'Forbidden: KB admin privileges required' USING ERRCODE = '42501';
     END IF;
-
     IF p_token_name IS NULL OR btrim(p_token_name) = '' THEN
         RAISE EXCEPTION 'token_name is required';
     END IF;
@@ -134,111 +106,74 @@ BEGIN
     v_raw_token := 'kb_live_' || encode(gen_random_bytes(24), 'hex');
 
     INSERT INTO knowledgebase.access_tokens (
-        token_name,
-        token_hash,
-        tenant_id,
-        scope_id,
-        include_global,
-        allowed_categories,
-        is_active,
-        expires_at,
-        created_by,
-        metadata
+        token_name, token_hash, tenant_id, all_tenants, scope_id, include_global,
+        allowed_categories, expires_at, created_by, metadata
     )
     VALUES (
-        btrim(p_token_name),
-        knowledgebase.hash_access_token(v_raw_token),
-        p_tenant_id,
-        p_scope_id,
-        COALESCE(p_include_global, TRUE),
-        p_allowed_categories,
-        TRUE,
-        p_expires_at,
-        auth.uid(),
-        COALESCE(p_metadata, '{}'::jsonb)
+        btrim(p_token_name), knowledgebase.hash_access_token(v_raw_token), p_tenant_id,
+        COALESCE(p_all_tenants, FALSE), p_scope_id, COALESCE(p_include_global, TRUE),
+        p_allowed_categories, p_expires_at, auth.uid(), COALESCE(p_metadata, '{}'::jsonb)
     )
     RETURNING * INTO v_row;
 
     INSERT INTO knowledgebase.access_token_audit (access_token_id, event_type, user_id, metadata)
-    VALUES (
-        v_row.id,
-        'created',
-        auth.uid(),
-        jsonb_build_object('token_name', v_row.token_name, 'tenant_id', v_row.tenant_id, 'scope_id', v_row.scope_id)
-    );
+    VALUES (v_row.id, 'created', auth.uid(),
+            jsonb_build_object('token_name', v_row.token_name, 'tenant_id', v_row.tenant_id, 'scope_id', v_row.scope_id));
 
     id := v_row.id;
     token_name := v_row.token_name;
     raw_token := v_raw_token;
     tenant_id := v_row.tenant_id;
+    all_tenants := v_row.all_tenants;
     scope_id := v_row.scope_id;
     include_global := v_row.include_global;
     allowed_categories := v_row.allowed_categories;
-    is_active := v_row.is_active;
     expires_at := v_row.expires_at;
-    metadata := v_row.metadata;
     created_at := v_row.created_at;
     RETURN NEXT;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION knowledgebase.revoke_access_token(
-    p_target TEXT
-)
+-- p_target: token id or token name.
+CREATE OR REPLACE FUNCTION knowledgebase.revoke_access_token(p_target TEXT)
 RETURNS BOOLEAN
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
 DECLARE
-    v_target TEXT;
-    v_uuid UUID;
-    v_revoked_id UUID;
+    v_target TEXT := btrim(COALESCE(p_target, ''));
+    v_revoked UUID[];
 BEGIN
     IF NOT knowledgebase.is_kb_admin() THEN
-        RAISE EXCEPTION 'Forbidden: KB admin privileges required to revoke access tokens';
+        RAISE EXCEPTION 'Forbidden: KB admin privileges required' USING ERRCODE = '42501';
     END IF;
 
-    v_target := btrim(COALESCE(p_target, ''));
-    IF v_target = '' THEN
-        RETURN FALSE;
-    END IF;
+    WITH revoked AS (
+        UPDATE knowledgebase.access_tokens t
+        SET is_active = FALSE
+        WHERE t.is_active
+          AND (t.token_name = v_target
+               OR (v_target ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                   AND t.id = v_target::uuid))
+        RETURNING t.id
+    )
+    SELECT array_agg(id) INTO v_revoked FROM revoked;
 
-    BEGIN
-        v_uuid := v_target::uuid;
-    EXCEPTION WHEN OTHERS THEN
-        v_uuid := NULL;
-    END;
+    INSERT INTO knowledgebase.access_token_audit (access_token_id, event_type, user_id, metadata)
+    SELECT r, 'revoked', auth.uid(), jsonb_build_object('target', v_target)
+    FROM unnest(COALESCE(v_revoked, '{}'::uuid[])) r;
 
-    IF v_uuid IS NOT NULL THEN
-        UPDATE knowledgebase.access_tokens
-        SET is_active = FALSE, updated_at = NOW()
-        WHERE id = v_uuid AND is_active = TRUE
-        RETURNING id INTO v_revoked_id;
-    ELSE
-        UPDATE knowledgebase.access_tokens
-        SET is_active = FALSE, updated_at = NOW()
-        WHERE token_name = v_target AND is_active = TRUE
-        RETURNING id INTO v_revoked_id;
-    END IF;
-
-    IF v_revoked_id IS NOT NULL THEN
-        INSERT INTO knowledgebase.access_token_audit (access_token_id, event_type, user_id, metadata)
-        VALUES (v_revoked_id, 'revoked', auth.uid(), jsonb_build_object('target', v_target));
-        RETURN TRUE;
-    END IF;
-
-    RETURN FALSE;
+    RETURN v_revoked IS NOT NULL;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION knowledgebase.list_access_tokens(
-    p_tenant_id UUID DEFAULT NULL
-)
+CREATE OR REPLACE FUNCTION knowledgebase.list_access_tokens(p_tenant_id UUID DEFAULT NULL)
 RETURNS TABLE (
     id UUID,
     token_name TEXT,
     tenant_id UUID,
+    all_tenants BOOLEAN,
     scope_id UUID,
     include_global BOOLEAN,
     allowed_categories TEXT[],
@@ -255,29 +190,17 @@ SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
 BEGIN
     IF NOT knowledgebase.is_kb_admin() THEN
-        RAISE EXCEPTION 'Forbidden: KB admin privileges required to list access tokens';
+        RAISE EXCEPTION 'Forbidden: KB admin privileges required' USING ERRCODE = '42501';
     END IF;
-
     RETURN QUERY
-    SELECT
-        t.id,
-        t.token_name,
-        t.tenant_id,
-        t.scope_id,
-        t.include_global,
-        t.allowed_categories,
-        t.is_active,
-        t.expires_at,
-        t.last_used_at,
-        t.created_by,
-        t.metadata,
-        t.created_at
+    SELECT t.id, t.token_name, t.tenant_id, t.all_tenants, t.scope_id, t.include_global,
+           t.allowed_categories, t.is_active, t.expires_at, t.last_used_at, t.created_by,
+           t.metadata, t.created_at
     FROM knowledgebase.access_tokens t
     WHERE p_tenant_id IS NULL OR t.tenant_id = p_tenant_id
     ORDER BY t.created_at DESC;
 END;
 $$;
-
 
 -- ============================================================================
 -- Dynamic Vector Index Management Functions (DBA-only DDL + authenticated list)
@@ -304,7 +227,7 @@ BEGIN
     IF p_tenant_id IS NULL THEN
         v_idx_name := 'idx_kb_chunks_hnsw_g_' || p_dimension;
         v_sql := format(
-            'CREATE INDEX %I ON knowledgebase.chunks USING hnsw (((embedding)::vector(%s)) vector_cosine_ops) WITH (m = %s, ef_construction = %s) WHERE tenant_id IS NULL AND vector_dims(embedding) = %s',
+            'CREATE INDEX %I ON knowledgebase.chunks USING hnsw (((embedding)::halfvec(%s)) halfvec_cosine_ops) WITH (m = %s, ef_construction = %s) WHERE tenant_id IS NULL AND vector_dims(embedding) = %s',
             v_idx_name,
             p_dimension,
             p_m,
@@ -314,7 +237,7 @@ BEGIN
     ELSE
         v_idx_name := 'idx_kb_chunks_hnsw_t_' || replace(p_tenant_id::text, '-', '_') || '_' || p_dimension;
         v_sql := format(
-            'CREATE INDEX %I ON knowledgebase.chunks USING hnsw (((embedding)::vector(%s)) vector_cosine_ops) WITH (m = %s, ef_construction = %s) WHERE tenant_id = %L AND vector_dims(embedding) = %s',
+            'CREATE INDEX %I ON knowledgebase.chunks USING hnsw (((embedding)::halfvec(%s)) halfvec_cosine_ops) WITH (m = %s, ef_construction = %s) WHERE tenant_id = %L AND vector_dims(embedding) = %s',
             v_idx_name,
             p_dimension,
             p_m,
@@ -538,48 +461,53 @@ $$;
 
 
 -- ============================================================================
--- Hybrid Search Core + Public RLS & Scoped-Token RPCs
--- (HNSW Cast + Fast GIN FTS + Cached ACL Groups + Strict Token Bounds)
+-- Search
 -- ============================================================================
-CREATE OR REPLACE FUNCTION knowledgebase._search_chunks_hybrid_core(
-    p_query TEXT,
-    p_query_embedding VECTOR,
-    p_match_count INT,
-    p_facet_keys TEXT[],
-    p_candidate_count INT,
-    p_rrf_k INT,
-    p_vector_weight DOUBLE PRECISION,
-    p_text_weight DOUBLE PRECISION,
-    p_fts_config TEXT,
-    p_min_vector_similarity DOUBLE PRECISION,
-    p_ef_search INT,
-    p_tenant_id UUID,
-    p_scope_id UUID,
-    p_include_global BOOLEAN,
-    p_allowed_categories TEXT[],
-    p_model_name TEXT,
-    p_is_rls BOOLEAN,
-    p_token_id UUID DEFAULT NULL,
-    p_token_tenant_id UUID DEFAULT NULL,
-    p_token_scope_id UUID DEFAULT NULL,
-    p_token_include_global BOOLEAN DEFAULT TRUE,
-    p_token_categories TEXT[] DEFAULT NULL,
-    p_token_allow_all_tenants BOOLEAN DEFAULT FALSE
+DO $$
+BEGIN
+    IF to_regtype('knowledgebase.search_result') IS NULL THEN
+        CREATE TYPE knowledgebase.search_result AS (
+            chunk_id UUID,
+            document_id UUID,
+            section_id UUID,
+            document_title TEXT,
+            section_title TEXT,
+            chunk_text TEXT,
+            facet_path TEXT,
+            metadata JSONB,
+            vector_score DOUBLE PRECISION,
+            text_score REAL,
+            hybrid_score DOUBLE PRECISION,
+            vector_rank INT,
+            text_rank INT
+        );
+    END IF;
+END $$;
+
+-- Hybrid search: HNSW vector candidates + strict/relaxed FTS candidates fused with RRF.
+-- Candidate documents = readable_document_ids() narrowed by the caller's filters.
+-- p_tenant_id / p_scope_id / p_include_global / p_allowed_categories only NARROW what the
+-- principal may read; they never widen it. 'system' is excluded unless explicitly requested.
+CREATE OR REPLACE FUNCTION knowledgebase.search_hybrid(
+    p_query TEXT DEFAULT NULL,
+    p_query_embedding VECTOR DEFAULT NULL,
+    p_match_count INT DEFAULT 5,
+    p_facet_keys TEXT[] DEFAULT NULL,
+    p_candidate_count INT DEFAULT NULL,
+    p_rrf_k INT DEFAULT 60,
+    p_vector_weight DOUBLE PRECISION DEFAULT 1.0,
+    p_text_weight DOUBLE PRECISION DEFAULT 1.0,
+    p_fts_config TEXT DEFAULT 'english',
+    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
+    p_ef_search INT DEFAULT NULL,
+    p_tenant_id UUID DEFAULT NULL,
+    p_scope_id UUID DEFAULT NULL,
+    p_include_global BOOLEAN DEFAULT TRUE,
+    p_allowed_categories TEXT[] DEFAULT NULL,
+    p_model_name TEXT DEFAULT NULL,
+    p_kb_token TEXT DEFAULT NULL
 )
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
+RETURNS SETOF knowledgebase.search_result
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, extensions, knowledgebase
@@ -587,29 +515,40 @@ AS $$
 DECLARE
     v_tsquery_strict tsquery;
     v_tsquery_or tsquery;
+    v_limit INT := GREATEST(COALESCE(p_match_count, 5), 1);
     v_candidate_count INT;
-    v_rrf_k INT;
-    v_vector_weight DOUBLE PRECISION;
-    v_text_weight DOUBLE PRECISION;
     v_query_dim INT;
-    v_limit INT;
     v_vec_cte TEXT;
     v_fts_ctes TEXT;
-    v_sql TEXT;
+    v_tok knowledgebase.access_tokens%ROWTYPE;
+    v_eff_tenant_id UUID := p_tenant_id;
+    v_eff_include_global BOOLEAN := COALESCE(p_include_global, TRUE);
+    v_eff_all_tenants BOOLEAN := (p_tenant_id IS NULL);
 BEGIN
     IF p_query_embedding IS NULL AND (p_query IS NULL OR btrim(p_query) = '') THEN
         RAISE EXCEPTION 'Query text or query embedding is required';
     END IF;
 
+    PERFORM knowledgebase._authorize(p_kb_token);
+
+    IF p_kb_token IS NOT NULL THEN
+        SELECT * INTO v_tok FROM knowledgebase.active_token();
+        IF FOUND THEN
+            v_eff_include_global := v_eff_include_global AND v_tok.include_global;
+            IF v_tok.tenant_id IS NOT NULL THEN
+                v_eff_tenant_id := v_tok.tenant_id;
+                v_eff_all_tenants := FALSE;
+            ELSIF NOT v_tok.all_tenants THEN
+                v_eff_tenant_id := NULL;
+                v_eff_all_tenants := FALSE;
+            END IF;
+        END IF;
+    END IF;
+
+    v_candidate_count := LEAST(COALESCE(p_candidate_count, GREATEST(v_limit * 10, 50)), 500);
     IF p_query_embedding IS NOT NULL THEN
         v_query_dim := vector_dims(p_query_embedding);
     END IF;
-
-    v_limit := GREATEST(COALESCE(p_match_count, 5), 1);
-    v_candidate_count := LEAST(COALESCE(p_candidate_count, GREATEST(v_limit * 10, 50)), 500);
-    v_rrf_k := GREATEST(COALESCE(p_rrf_k, 60), 1);
-    v_vector_weight := GREATEST(COALESCE(p_vector_weight, 1.0), 0.0);
-    v_text_weight := GREATEST(COALESCE(p_text_weight, 1.0), 0.0);
 
     BEGIN
         PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
@@ -619,63 +558,154 @@ BEGIN
     END;
 
     IF p_query IS NOT NULL AND btrim(p_query) <> '' THEN
-        SELECT q.strict_query, q.relaxed_query
-        INTO v_tsquery_strict, v_tsquery_or
+        SELECT q.strict_query, q.relaxed_query INTO v_tsquery_strict, v_tsquery_or
         FROM knowledgebase.build_fts_queries(p_query, p_fts_config) q;
+        -- Skip expensive relaxed OR FTS scans when vector search already provides semantic recall.
+        IF v_query_dim IS NOT NULL THEN
+            v_tsquery_or := NULL;
+        END IF;
     END IF;
 
     IF v_query_dim IS NOT NULL THEN
-        v_vec_cte := format($v$
-            SELECT
-                c.id AS chunk_id,
-                (1 - ((c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))))::DOUBLE PRECISION AS vector_similarity,
-                ROW_NUMBER() OVER (ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))) AS vector_rank
-            FROM knowledgebase.chunks c
-            WHERE c.embedding IS NOT NULL
-              AND vector_dims(c.embedding) = %1$s
-              AND c.document_id IN (SELECT id FROM authorized_docs)
-              AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
-              AND ($3 IS NULL OR (1 - ((c.embedding::vector(%1$s)) <=> ($1::vector(%1$s)))) >= $3)
-            ORDER BY (c.embedding::vector(%1$s)) <=> ($1::vector(%1$s))
-            LIMIT $4
-        $v$, v_query_dim);
+        IF v_eff_tenant_id IS NULL AND NOT v_eff_all_tenants AND v_eff_include_global THEN
+            -- Global-only: hits partial HNSW idx_kb_chunks_hnsw_g_<dim>
+            v_vec_cte := format($v$
+                SELECT
+                    c.id AS chunk_id,
+                    (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
+                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank
+                FROM knowledgebase.chunks c
+                WHERE c.embedding IS NOT NULL
+                  AND c.tenant_id IS NULL
+                  AND vector_dims(c.embedding) = %1$s
+                  AND c.document_id IN (SELECT id FROM docs)
+                  AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
+                  AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
+                ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
+                LIMIT $4
+            $v$, v_query_dim);
+        ELSIF v_eff_tenant_id IS NOT NULL AND NOT v_eff_include_global THEN
+            -- Single-tenant only: hits partial HNSW idx_kb_chunks_hnsw_t_<tenant>_<dim>
+            v_vec_cte := format($v$
+                SELECT
+                    c.id AS chunk_id,
+                    (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
+                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank
+                FROM knowledgebase.chunks c
+                WHERE c.embedding IS NOT NULL
+                  AND c.tenant_id = %2$L::uuid
+                  AND vector_dims(c.embedding) = %1$s
+                  AND c.document_id IN (SELECT id FROM docs)
+                  AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
+                  AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
+                ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
+                LIMIT $4
+            $v$, v_query_dim, v_eff_tenant_id);
+        ELSIF v_eff_tenant_id IS NOT NULL AND v_eff_include_global THEN
+            -- Single-tenant + global: merges top-K from idx_kb_chunks_hnsw_g_<dim> and idx_kb_chunks_hnsw_t_<tenant>_<dim>
+            v_vec_cte := format($v$
+                SELECT
+                    combined.chunk_id,
+                    combined.vector_similarity,
+                    ROW_NUMBER() OVER (ORDER BY combined.dist) AS vector_rank
+                FROM (
+                    (
+                        SELECT
+                            c.id AS chunk_id,
+                            ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS dist,
+                            (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity
+                        FROM knowledgebase.chunks c
+                        WHERE c.embedding IS NOT NULL
+                          AND c.tenant_id IS NULL
+                          AND vector_dims(c.embedding) = %1$s
+                          AND c.document_id IN (SELECT id FROM docs)
+                          AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
+                          AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
+                        ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
+                        LIMIT $4
+                    )
+                    UNION ALL
+                    (
+                        SELECT
+                            c.id AS chunk_id,
+                            ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS dist,
+                            (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity
+                        FROM knowledgebase.chunks c
+                        WHERE c.embedding IS NOT NULL
+                          AND c.tenant_id = %2$L::uuid
+                          AND vector_dims(c.embedding) = %1$s
+                          AND c.document_id IN (SELECT id FROM docs)
+                          AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
+                          AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
+                        ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
+                        LIMIT $4
+                    )
+                ) combined
+                ORDER BY combined.dist
+                LIMIT $4
+            $v$, v_query_dim, v_eff_tenant_id);
+        ELSIF NOT v_eff_include_global AND NOT v_eff_all_tenants THEN
+            v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank WHERE FALSE';
+        ELSE
+            -- Multi-tenant without a specific p_tenant_id filter
+            v_vec_cte := format($v$
+                SELECT
+                    c.id AS chunk_id,
+                    (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
+                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank
+                FROM knowledgebase.chunks c
+                WHERE c.embedding IS NOT NULL
+                  AND vector_dims(c.embedding) = %1$s
+                  AND c.document_id IN (SELECT id FROM docs)
+                  AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
+                  AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
+                ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
+                LIMIT $4
+            $v$, v_query_dim);
+        END IF;
     ELSE
         v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank WHERE FALSE';
     END IF;
 
-    IF v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL THEN
+    IF v_tsquery_strict IS NOT NULL AND v_tsquery_or IS NULL THEN
         v_fts_ctes := $f$
-        fts_strict AS MATERIALIZED (
+        fts_candidates AS (
             SELECT
                 c.id AS chunk_id,
                 (2.0 * ts_rank_cd(c.search_vector, $5, 32))::REAL AS fts_score,
-                TRUE AS is_strict
+                TRUE AS is_strict,
+                ROW_NUMBER() OVER (ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC) AS text_rank
+            FROM knowledgebase.chunks c
+            WHERE c.search_vector @@ $5
+              AND c.document_id IN (SELECT id FROM docs)
+            ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC
+            LIMIT $4
+        )
+        $f$;
+    ELSIF v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL THEN
+        v_fts_ctes := $f$
+        fts_strict AS MATERIALIZED (
+            SELECT c.id AS chunk_id, (2.0 * ts_rank_cd(c.search_vector, $5, 32))::REAL AS fts_score, TRUE AS is_strict
             FROM knowledgebase.chunks c
             WHERE $5 IS NOT NULL
               AND c.search_vector @@ $5
-              AND c.document_id IN (SELECT id FROM authorized_docs)
+              AND c.document_id IN (SELECT id FROM docs)
             ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC
             LIMIT $4
         ),
         fts_scored AS (
             SELECT chunk_id, fts_score, is_strict FROM fts_strict
             UNION ALL
-            SELECT
-                c.id AS chunk_id,
-                ts_rank_cd(c.search_vector, $6, 32)::REAL AS fts_score,
-                FALSE AS is_strict
+            SELECT c.id, ts_rank_cd(c.search_vector, $6, 32)::REAL, FALSE
             FROM knowledgebase.chunks c
             WHERE NOT EXISTS (SELECT 1 FROM fts_strict)
               AND $6 IS NOT NULL
               AND c.search_vector @@ $6
-              AND c.document_id IN (SELECT id FROM authorized_docs)
+              AND c.document_id IN (SELECT id FROM docs)
         ),
         fts_candidates AS (
-            SELECT
-                fs.chunk_id,
-                fs.fts_score,
-                fs.is_strict,
-                ROW_NUMBER() OVER (ORDER BY fs.fts_score DESC, fs.chunk_id ASC) AS text_rank
+            SELECT fs.chunk_id, fs.fts_score, fs.is_strict,
+                   ROW_NUMBER() OVER (ORDER BY fs.fts_score DESC, fs.chunk_id ASC) AS text_rank
             FROM fts_scored fs
             ORDER BY fs.fts_score DESC, fs.chunk_id ASC
             LIMIT $4
@@ -689,325 +719,75 @@ BEGIN
         $f$;
     END IF;
 
-    v_sql := format($q$
-        WITH rls_acl_groups AS MATERIALIZED (
-            SELECT
-                g.tenant_id,
-                g.scope_id,
-                g.owner_id,
-                g.top_level_category,
-                knowledgebase.can_read_document_row(
-                    g.tenant_id, g.scope_id, g.owner_id, g.top_level_category, NULL::uuid
-                ) AS group_allowed
-            FROM (
-                SELECT DISTINCT d.tenant_id, d.scope_id, d.owner_id, d.top_level_category
+    BEGIN
+        RETURN QUERY EXECUTE format($q$
+            WITH docs AS MATERIALIZED (
+                SELECT d.id, d.title
                 FROM knowledgebase.documents d
-                WHERE $10
-                  AND (
-                      ($14 AND d.tenant_id IS NULL)
-                      OR (d.tenant_id IS NOT NULL
-                          AND ($12 IS NULL OR d.tenant_id = $12)
-                          AND ($13 IS NULL OR d.scope_id = $13))
-                  )
-            ) g
-        ),
-        authorized_docs AS MATERIALIZED (
-            SELECT d.id, d.title
-            FROM knowledgebase.documents d
-            LEFT JOIN rls_acl_groups ag
-              ON $10
-             AND ag.tenant_id IS NOT DISTINCT FROM d.tenant_id
-             AND ag.scope_id IS NOT DISTINCT FROM d.scope_id
-             AND ag.owner_id IS NOT DISTINCT FROM d.owner_id
-             AND ag.top_level_category IS NOT DISTINCT FROM d.top_level_category
-            WHERE (
-                -- Category enforcement:
-                -- Token mode: token's allowed_categories is a hard ceiling; without it, 'system' is always excluded.
-                -- RLS / DBA mode: default excludes 'system' unless explicitly requested (and authorized by RLS).
-                ($17 IS NOT NULL AND (
-                    ($21 IS NOT NULL AND d.top_level_category = ANY($21) AND ($11 IS NULL OR d.top_level_category = ANY($11)))
-                    OR ($21 IS NULL AND d.top_level_category IS DISTINCT FROM 'system' AND ($11 IS NULL OR d.top_level_category = ANY($11)))
-                ))
-                OR ($17 IS NULL AND (
-                    ($11 IS NOT NULL AND d.top_level_category = ANY($11))
-                    OR ($11 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
-                ))
-            )
-            AND (
-                -- Mode 1: Scoped static API token (locked to token's tenant_id / scope_id / include_global)
-                ($17 IS NOT NULL AND (
-                    -- Tenant-locked token: only that tenant (+ global if BOTH token and caller allow global)
-                    ($18 IS NOT NULL AND (
-                        (d.tenant_id = $18 AND (
-                            ($19 IS NOT NULL AND d.scope_id = $19)
-                            OR ($19 IS NULL AND ($13 IS NULL OR d.scope_id = $13))
-                        ))
-                        OR ($20 AND COALESCE($14, TRUE) AND d.tenant_id IS NULL AND (
-                            ($19 IS NOT NULL AND d.scope_id = $19)
-                            OR ($19 IS NULL AND ($13 IS NULL OR d.scope_id = $13))
-                        ))
-                    ))
-                    -- Global-only token (default when token.tenant_id IS NULL): strictly global docs unless allow_all_tenants
-                    OR ($18 IS NULL AND NOT $22 AND d.tenant_id IS NULL AND (
-                        ($19 IS NOT NULL AND d.scope_id = $19)
-                        OR ($19 IS NULL AND ($13 IS NULL OR d.scope_id = $13))
-                    ))
-                    -- Explicit multi-tenant token (metadata.allow_all_tenants = true)
-                    OR ($18 IS NULL AND $22 AND (
-                        (COALESCE($14, TRUE) AND d.tenant_id IS NULL)
-                        OR (d.tenant_id IS NOT NULL AND ($12 IS NULL OR d.tenant_id = $12))
-                    ) AND (
-                        ($19 IS NOT NULL AND d.scope_id = $19)
-                        OR ($19 IS NULL AND ($13 IS NULL OR d.scope_id = $13))
-                    ))
-                ))
-                -- Mode 2: End-user RLS (auth.uid())
-                OR ($17 IS NULL AND $10 AND (
-                    ($14 AND d.tenant_id IS NULL)
-                    OR (d.tenant_id IS NOT NULL
-                        AND ($12 IS NULL OR d.tenant_id = $12)
-                        AND ($13 IS NULL OR d.scope_id = $13))
-                ) AND (
-                    COALESCE(ag.group_allowed, FALSE)
-                    OR (
-                        EXISTS (
-                            SELECT 1
-                            FROM knowledgebase.document_owners do2
-                            WHERE do2.document_id = d.id AND do2.owner_id = auth.uid()
-                        )
-                        AND knowledgebase.can_read_document_row(
-                            d.tenant_id, d.scope_id, d.owner_id, d.top_level_category, d.id
-                        )
+                WHERE d.id IN (
+                    SELECT knowledgebase.readable_document_ids(
+                        p_tenant_id => $12,
+                        p_scope_id => $13,
+                        p_include_global => $14,
+                        p_allowed_categories => $11,
+                        p_facet_keys => $15,
+                        p_exclude_system => ($11 IS NULL)
                     )
-                ))
-                -- Mode 3: Direct DBA (postgres / supabase_admin only)
-                OR ($17 IS NULL AND NOT $10 AND (
-                    ($14 AND d.tenant_id IS NULL)
-                    OR (d.tenant_id IS NOT NULL
-                        AND ($12 IS NULL OR d.tenant_id = $12)
-                        AND ($13 IS NULL OR d.scope_id = $13))
-                ))
-            )
-            AND (
-                $15 IS NULL
-                OR EXISTS (
-                    SELECT 1
-                    FROM knowledgebase.document_facets df
-                    JOIN knowledgebase.facets f ON f.id = df.facet_id
-                    WHERE df.document_id = d.id AND f.facet_key = ANY($15)
                 )
+            ),
+            vector_candidates AS (
+                %s
+            ),
+            %s,
+            fused AS (
+                SELECT
+                    COALESCE(vc.chunk_id, fc.chunk_id) AS chunk_id,
+                    vc.vector_similarity,
+                    fc.fts_score AS text_score,
+                    vc.vector_rank::INT AS vector_rank,
+                    fc.text_rank::INT AS text_rank,
+                    (
+                        (CASE WHEN vc.vector_rank IS NOT NULL THEN ($7 / ($9 + vc.vector_rank)) ELSE 0.0 END)
+                        +
+                        (CASE
+                            WHEN fc.text_rank IS NOT NULL AND fc.is_strict THEN ($8 / ($9 + fc.text_rank))
+                            WHEN fc.text_rank IS NOT NULL THEN (($8 * 0.15) / ($9 + fc.text_rank))
+                            ELSE 0.0
+                        END)
+                    )::DOUBLE PRECISION AS rrf_score
+                FROM vector_candidates vc
+                FULL OUTER JOIN fts_candidates fc ON vc.chunk_id = fc.chunk_id
+            ),
+            top_candidates AS (
+                SELECT * FROM fused ORDER BY rrf_score DESC LIMIT $10
             )
-        ),
-        vector_candidates AS (
-            %s
-        ),
-        %s,
-        fused AS (
             SELECT
-                COALESCE(vc.chunk_id, fc.chunk_id) AS chunk_id,
-                vc.vector_similarity,
-                fc.fts_score AS text_score,
-                vc.vector_rank::INT AS vector_rank,
-                fc.text_rank::INT AS text_rank,
-                (
-                    (CASE WHEN vc.vector_rank IS NOT NULL THEN ($7 / ($9 + vc.vector_rank)) ELSE 0.0 END)
-                    +
-                    (CASE
-                        WHEN fc.text_rank IS NOT NULL AND fc.is_strict THEN ($8 / ($9 + fc.text_rank))
-                        WHEN fc.text_rank IS NOT NULL THEN (($8 * 0.15) / ($9 + fc.text_rank))
-                        ELSE 0.0
-                    END)
-                )::DOUBLE PRECISION AS rrf_score
-            FROM vector_candidates vc
-            FULL OUTER JOIN fts_candidates fc ON vc.chunk_id = fc.chunk_id
-        ),
-        top_candidates AS (
-            SELECT *
-            FROM fused
-            ORDER BY rrf_score DESC
-            LIMIT $16
-        )
-        SELECT
-            c.id AS chunk_id,
-            ad.id AS document_id,
-            ad.title AS document_title,
-            ds.heading AS section_title,
-            c.content AS chunk_text,
-            c.metadata ->> 'facet_path' AS facet_path,
-            c.metadata AS metadata,
-            tc.vector_similarity AS vector_score,
-            tc.text_score AS text_score,
-            tc.rrf_score AS hybrid_score,
-            tc.vector_rank,
-            tc.text_rank
-        FROM top_candidates tc
-        JOIN knowledgebase.chunks c ON c.id = tc.chunk_id
-        JOIN authorized_docs ad ON ad.id = c.document_id
-        LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-        ORDER BY tc.rrf_score DESC, ad.title ASC
-    $q$, v_vec_cte, v_fts_ctes);
-
-    RETURN QUERY EXECUTE v_sql
-    USING p_query_embedding, p_model_name, p_min_vector_similarity, v_candidate_count,
-          v_tsquery_strict, v_tsquery_or, v_vector_weight, v_text_weight, v_rrf_k,
-          p_is_rls, p_allowed_categories, p_tenant_id, p_scope_id, p_include_global,
-          p_facet_keys, v_limit,
-          p_token_id, p_token_tenant_id, p_token_scope_id, p_token_include_global,
-          p_token_categories, p_token_allow_all_tenants;
+                c.id, docs.id, c.section_id, docs.title, ds.heading, c.content,
+                c.metadata ->> 'facet_path', c.metadata,
+                tc.vector_similarity, tc.text_score, tc.rrf_score, tc.vector_rank, tc.text_rank
+            FROM top_candidates tc
+            JOIN knowledgebase.chunks c ON c.id = tc.chunk_id
+            JOIN docs ON docs.id = c.document_id
+            LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
+            ORDER BY tc.rrf_score DESC, docs.title ASC
+        $q$, v_vec_cte, v_fts_ctes)
+        USING p_query_embedding, p_model_name, p_min_vector_similarity, v_candidate_count,
+              v_tsquery_strict, v_tsquery_or,
+              GREATEST(COALESCE(p_vector_weight, 1.0), 0.0),
+              GREATEST(COALESCE(p_text_weight, 1.0), 0.0),
+              GREATEST(COALESCE(p_rrf_k, 60), 1),
+              v_limit, p_allowed_categories, p_tenant_id, p_scope_id, COALESCE(p_include_global, TRUE),
+              p_facet_keys;
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+        RAISE;
+    END;
 END;
 $$;
 
--- Hardened RLS-enforced executor: always checks auth.uid() and locks p_is_rls = TRUE
-CREATE OR REPLACE FUNCTION knowledgebase._search_chunks_rls_exec(
-    p_query TEXT,
-    p_query_embedding VECTOR,
-    p_match_count INT,
-    p_facet_keys TEXT[],
-    p_candidate_count INT,
-    p_rrf_k INT,
-    p_vector_weight DOUBLE PRECISION,
-    p_text_weight DOUBLE PRECISION,
-    p_fts_config TEXT,
-    p_min_vector_similarity DOUBLE PRECISION,
-    p_ef_search INT,
-    p_tenant_id UUID,
-    p_scope_id UUID,
-    p_include_global BOOLEAN,
-    p_allowed_categories TEXT[],
-    p_model_name TEXT
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-BEGIN
-    IF auth.uid() IS NULL THEN
-        RETURN;
-    END IF;
-
-    RETURN QUERY
-    SELECT *
-    FROM knowledgebase._search_chunks_hybrid_core(
-        p_query => p_query,
-        p_query_embedding => p_query_embedding,
-        p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
-        p_candidate_count => p_candidate_count,
-        p_rrf_k => p_rrf_k,
-        p_vector_weight => p_vector_weight,
-        p_text_weight => p_text_weight,
-        p_fts_config => p_fts_config,
-        p_min_vector_similarity => p_min_vector_similarity,
-        p_ef_search => p_ef_search,
-        p_tenant_id => p_tenant_id,
-        p_scope_id => p_scope_id,
-        p_include_global => p_include_global,
-        p_allowed_categories => p_allowed_categories,
-        p_model_name => p_model_name,
-        p_is_rls => TRUE
-    );
-END;
-$$;
-
--- ============================================================================
--- Public Mode 1: End-User RLS Search RPCs (authenticated only; zero service_role)
--- ============================================================================
-CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_hybrid_rls(
-    p_query TEXT,
-    p_query_embedding VECTOR,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_candidate_count INT DEFAULT NULL,
-    p_rrf_k INT DEFAULT 60,
-    p_vector_weight DOUBLE PRECISION DEFAULT 1.0,
-    p_text_weight DOUBLE PRECISION DEFAULT 1.0,
-    p_fts_config TEXT DEFAULT 'english',
-    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
-    p_ef_search INT DEFAULT NULL,
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL,
-    p_model_name TEXT DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-BEGIN
-    IF p_query_embedding IS NULL AND (p_query IS NULL OR btrim(p_query) = '') THEN
-        RAISE EXCEPTION 'Query text or query embedding is required';
-    END IF;
-
-    IF auth.uid() IS NOT NULL THEN
-        RETURN QUERY
-        SELECT *
-        FROM knowledgebase._search_chunks_rls_exec(
-            p_query, p_query_embedding, p_match_count, p_facet_keys, p_candidate_count,
-            p_rrf_k, p_vector_weight, p_text_weight, p_fts_config, p_min_vector_similarity,
-            p_ef_search, p_tenant_id, p_scope_id, p_include_global, p_allowed_categories, p_model_name
-        );
-        RETURN;
-    END IF;
-
-    IF current_user IN ('postgres', 'supabase_admin') THEN
-        RETURN QUERY
-        SELECT *
-        FROM knowledgebase._search_chunks_hybrid_core(
-            p_query => p_query,
-            p_query_embedding => p_query_embedding,
-            p_match_count => p_match_count,
-            p_facet_keys => p_facet_keys,
-            p_candidate_count => p_candidate_count,
-            p_rrf_k => p_rrf_k,
-            p_vector_weight => p_vector_weight,
-            p_text_weight => p_text_weight,
-            p_fts_config => p_fts_config,
-            p_min_vector_similarity => p_min_vector_similarity,
-            p_ef_search => p_ef_search,
-            p_tenant_id => p_tenant_id,
-            p_scope_id => p_scope_id,
-            p_include_global => p_include_global,
-            p_allowed_categories => p_allowed_categories,
-            p_model_name => p_model_name,
-            p_is_rls => FALSE
-        );
-        RETURN;
-    END IF;
-
-    RETURN;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding_rls(
+-- Vector-only search (same access and filters as search_hybrid).
+CREATE OR REPLACE FUNCTION knowledgebase.search_vector(
     p_query_embedding VECTOR,
     p_match_count INT DEFAULT 5,
     p_facet_keys TEXT[] DEFAULT NULL,
@@ -1017,34 +797,20 @@ CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding_rls(
     p_scope_id UUID DEFAULT NULL,
     p_include_global BOOLEAN DEFAULT TRUE,
     p_allowed_categories TEXT[] DEFAULT NULL,
-    p_model_name TEXT DEFAULT NULL
+    p_model_name TEXT DEFAULT NULL,
+    p_kb_token TEXT DEFAULT NULL
 )
-RETURNS TABLE (
-    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
-    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
-    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY INVOKER
+RETURNS SETOF knowledgebase.search_result
+LANGUAGE sql
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
-BEGIN
-    IF p_query_embedding IS NULL THEN
-        RAISE EXCEPTION 'Query embedding is required';
-    END IF;
-    RETURN QUERY
-    SELECT
-        r.chunk_id, r.document_id, r.document_title, r.section_title,
-        r.chunk_text, r.facet_path, r.metadata, r.vector_score,
-        NULL::REAL AS text_score, r.vector_score AS hybrid_score,
-        r.vector_rank, NULL::INT AS text_rank
-    FROM knowledgebase.search_chunks_hybrid_rls(
-        p_query => NULL,
+    SELECT r.chunk_id, r.document_id, r.section_id, r.document_title, r.section_title, r.chunk_text,
+           r.facet_path, r.metadata, r.vector_score, NULL::REAL, r.vector_score, r.vector_rank, NULL::INT
+    FROM knowledgebase.search_hybrid(
         p_query_embedding => p_query_embedding,
         p_match_count => p_match_count,
         p_facet_keys => p_facet_keys,
         p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
-        p_vector_weight => 1.0,
         p_text_weight => 0.0,
         p_min_vector_similarity => p_min_vector_similarity,
         p_ef_search => p_ef_search,
@@ -1052,218 +818,14 @@ BEGIN
         p_scope_id => p_scope_id,
         p_include_global => p_include_global,
         p_allowed_categories => p_allowed_categories,
-        p_model_name => p_model_name
-    ) r
-    ORDER BY r.vector_score DESC, r.document_title ASC;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text_rls(
-    p_query TEXT,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_fts_config TEXT DEFAULT 'english',
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
-    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
-    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-BEGIN
-    IF p_query IS NULL OR btrim(p_query) = '' THEN
-        RAISE EXCEPTION 'Full-text query is required';
-    END IF;
-    RETURN QUERY
-    SELECT
-        r.chunk_id, r.document_id, r.document_title, r.section_title,
-        r.chunk_text, r.facet_path, r.metadata, NULL::DOUBLE PRECISION AS vector_score,
-        r.text_score, r.text_score::DOUBLE PRECISION AS hybrid_score,
-        NULL::INT AS vector_rank, r.text_rank
-    FROM knowledgebase.search_chunks_hybrid_rls(
-        p_query => p_query,
-        p_query_embedding => NULL::vector,
-        p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
-        p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
-        p_vector_weight => 0.0,
-        p_text_weight => 1.0,
-        p_fts_config => p_fts_config,
-        p_tenant_id => p_tenant_id,
-        p_scope_id => p_scope_id,
-        p_include_global => p_include_global,
-        p_allowed_categories => p_allowed_categories
-    ) r
-    ORDER BY r.text_score DESC, r.document_title ASC;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION knowledgebase.get_navigation_facets_rls(
-    p_facet_type TEXT DEFAULT NULL
-)
-RETURNS TABLE (
-    facet_id UUID,
-    facet_type TEXT,
-    facet_key TEXT,
-    label TEXT,
-    parent_facet_id UUID,
-    sort_order INT,
-    document_count BIGINT
-)
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-BEGIN
-    RETURN QUERY
-    SELECT f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order, COUNT(df.document_id)
-    FROM knowledgebase.facets f
-    LEFT JOIN knowledgebase.document_facets df ON df.facet_id = f.id
-    WHERE p_facet_type IS NULL OR f.facet_type = p_facet_type
-    GROUP BY f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order
-    ORDER BY f.facet_type ASC, f.sort_order ASC, f.label ASC;
-END;
-$$;
-
-
--- ============================================================================
--- Public Mode 2: Scoped Static API Token RPCs (publishable/anon key + p_kb_token)
--- Zero service_role; access_tokens table remains completely inaccessible directly.
--- ============================================================================
-CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_hybrid_by_token(
-    p_kb_token TEXT,
-    p_query TEXT,
-    p_query_embedding VECTOR,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_candidate_count INT DEFAULT NULL,
-    p_rrf_k INT DEFAULT 60,
-    p_vector_weight DOUBLE PRECISION DEFAULT 1.0,
-    p_text_weight DOUBLE PRECISION DEFAULT 1.0,
-    p_fts_config TEXT DEFAULT 'english',
-    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
-    p_ef_search INT DEFAULT NULL,
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL,
-    p_model_name TEXT DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID,
-    document_id UUID,
-    document_title TEXT,
-    section_title TEXT,
-    chunk_text TEXT,
-    facet_path TEXT,
-    metadata JSONB,
-    vector_score DOUBLE PRECISION,
-    text_score REAL,
-    hybrid_score DOUBLE PRECISION,
-    vector_rank INT,
-    text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-DECLARE
-    v_tok RECORD;
-BEGIN
-    SELECT * INTO v_tok FROM knowledgebase._validate_kb_token(p_kb_token);
-
-    RETURN QUERY
-    SELECT *
-    FROM knowledgebase._search_chunks_hybrid_core(
-        p_query => p_query,
-        p_query_embedding => p_query_embedding,
-        p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
-        p_candidate_count => p_candidate_count,
-        p_rrf_k => p_rrf_k,
-        p_vector_weight => p_vector_weight,
-        p_text_weight => p_text_weight,
-        p_fts_config => p_fts_config,
-        p_min_vector_similarity => p_min_vector_similarity,
-        p_ef_search => p_ef_search,
-        p_tenant_id => p_tenant_id,
-        p_scope_id => p_scope_id,
-        p_include_global => p_include_global,
-        p_allowed_categories => p_allowed_categories,
         p_model_name => p_model_name,
-        p_is_rls => FALSE,
-        p_token_id => v_tok.token_id,
-        p_token_tenant_id => v_tok.tenant_id,
-        p_token_scope_id => v_tok.scope_id,
-        p_token_include_global => v_tok.include_global,
-        p_token_categories => v_tok.allowed_categories,
-        p_token_allow_all_tenants => v_tok.allow_all_tenants
-    );
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION knowledgebase.match_chunks_by_embedding_by_token(
-    p_kb_token TEXT,
-    p_query_embedding VECTOR,
-    p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
-    p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
-    p_ef_search INT DEFAULT NULL,
-    p_tenant_id UUID DEFAULT NULL,
-    p_scope_id UUID DEFAULT NULL,
-    p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL,
-    p_model_name TEXT DEFAULT NULL
-)
-RETURNS TABLE (
-    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
-    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
-    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, public, extensions, knowledgebase
-AS $$
-BEGIN
-    IF p_query_embedding IS NULL THEN
-        RAISE EXCEPTION 'Query embedding is required';
-    END IF;
-    RETURN QUERY
-    SELECT
-        r.chunk_id, r.document_id, r.document_title, r.section_title,
-        r.chunk_text, r.facet_path, r.metadata, r.vector_score,
-        NULL::REAL AS text_score, r.vector_score AS hybrid_score,
-        r.vector_rank, NULL::INT AS text_rank
-    FROM knowledgebase.search_chunks_hybrid_by_token(
-        p_kb_token => p_kb_token,
-        p_query => NULL,
-        p_query_embedding => p_query_embedding,
-        p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
-        p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
-        p_vector_weight => 1.0,
-        p_text_weight => 0.0,
-        p_min_vector_similarity => p_min_vector_similarity,
-        p_ef_search => p_ef_search,
-        p_tenant_id => p_tenant_id,
-        p_scope_id => p_scope_id,
-        p_include_global => p_include_global,
-        p_allowed_categories => p_allowed_categories,
-        p_model_name => p_model_name
+        p_kb_token => p_kb_token
     ) r
     ORDER BY r.vector_score DESC, r.document_title ASC;
-END;
 $$;
 
-CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text_by_token(
-    p_kb_token TEXT,
+-- Full-text-only search (same access and filters as search_hybrid).
+CREATE OR REPLACE FUNCTION knowledgebase.search_fts(
     p_query TEXT,
     p_match_count INT DEFAULT 5,
     p_facet_keys TEXT[] DEFAULT NULL,
@@ -1271,49 +833,36 @@ CREATE OR REPLACE FUNCTION knowledgebase.search_chunks_full_text_by_token(
     p_tenant_id UUID DEFAULT NULL,
     p_scope_id UUID DEFAULT NULL,
     p_include_global BOOLEAN DEFAULT TRUE,
-    p_allowed_categories TEXT[] DEFAULT NULL
+    p_allowed_categories TEXT[] DEFAULT NULL,
+    p_kb_token TEXT DEFAULT NULL
 )
-RETURNS TABLE (
-    chunk_id UUID, document_id UUID, document_title TEXT, section_title TEXT,
-    chunk_text TEXT, facet_path TEXT, metadata JSONB, vector_score DOUBLE PRECISION,
-    text_score REAL, hybrid_score DOUBLE PRECISION, vector_rank INT, text_rank INT
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
+RETURNS SETOF knowledgebase.search_result
+LANGUAGE sql
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
-BEGIN
-    IF p_query IS NULL OR btrim(p_query) = '' THEN
-        RAISE EXCEPTION 'Full-text query is required';
-    END IF;
-    RETURN QUERY
-    SELECT
-        r.chunk_id, r.document_id, r.document_title, r.section_title,
-        r.chunk_text, r.facet_path, r.metadata, NULL::DOUBLE PRECISION AS vector_score,
-        r.text_score, r.text_score::DOUBLE PRECISION AS hybrid_score,
-        NULL::INT AS vector_rank, r.text_rank
-    FROM knowledgebase.search_chunks_hybrid_by_token(
-        p_kb_token => p_kb_token,
+    SELECT r.chunk_id, r.document_id, r.section_id, r.document_title, r.section_title, r.chunk_text,
+           r.facet_path, r.metadata, NULL::DOUBLE PRECISION, r.text_score, r.text_score::DOUBLE PRECISION,
+           NULL::INT, r.text_rank
+    FROM knowledgebase.search_hybrid(
         p_query => p_query,
-        p_query_embedding => NULL::vector,
         p_match_count => p_match_count,
         p_facet_keys => p_facet_keys,
         p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
         p_vector_weight => 0.0,
-        p_text_weight => 1.0,
         p_fts_config => p_fts_config,
         p_tenant_id => p_tenant_id,
         p_scope_id => p_scope_id,
         p_include_global => p_include_global,
-        p_allowed_categories => p_allowed_categories
+        p_allowed_categories => p_allowed_categories,
+        p_kb_token => p_kb_token
     ) r
     ORDER BY r.text_score DESC, r.document_title ASC;
-END;
 $$;
 
-CREATE OR REPLACE FUNCTION knowledgebase.get_navigation_facets_by_token(
-    p_kb_token TEXT,
-    p_facet_type TEXT DEFAULT NULL
+-- Facet tree with the number of documents the principal can read under each facet.
+CREATE OR REPLACE FUNCTION knowledgebase.get_facets(
+    p_facet_type TEXT DEFAULT NULL,
+    p_kb_token TEXT DEFAULT NULL
 )
 RETURNS TABLE (
     facet_id UUID,
@@ -1328,46 +877,32 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
-DECLARE
-    v_tok RECORD;
 BEGIN
-    SELECT * INTO v_tok FROM knowledgebase._validate_kb_token(p_kb_token);
-
-    RETURN QUERY
-    SELECT
-        f.id,
-        f.facet_type,
-        f.facet_key,
-        f.label,
-        f.parent_facet_id,
-        f.sort_order,
-        COUNT(d.id) AS document_count
-    FROM knowledgebase.facets f
-    LEFT JOIN knowledgebase.document_facets df ON df.facet_id = f.id
-    LEFT JOIN knowledgebase.documents d
-      ON d.id = df.document_id
-     AND (
-         (v_tok.allowed_categories IS NOT NULL AND d.top_level_category = ANY(v_tok.allowed_categories))
-         OR (v_tok.allowed_categories IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
-     )
-     AND (
-         (v_tok.tenant_id IS NOT NULL AND (
-             (d.tenant_id = v_tok.tenant_id AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-             OR (v_tok.include_global AND d.tenant_id IS NULL AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-         ))
-         OR (v_tok.tenant_id IS NULL AND NOT v_tok.allow_all_tenants AND d.tenant_id IS NULL AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-         OR (v_tok.tenant_id IS NULL AND v_tok.allow_all_tenants AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-     )
-    WHERE p_facet_type IS NULL OR f.facet_type = p_facet_type
-    GROUP BY f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order
-    ORDER BY f.facet_type ASC, f.sort_order ASC, f.label ASC;
+    PERFORM knowledgebase._authorize(p_kb_token);
+    BEGIN
+        RETURN QUERY
+        WITH readable AS MATERIALIZED (SELECT knowledgebase.readable_document_ids() AS id)
+        SELECT f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order,
+               COUNT(r.id)
+        FROM knowledgebase.facets f
+        JOIN knowledgebase.document_facets df ON df.facet_id = f.id
+        JOIN readable r ON r.id = df.document_id
+        WHERE p_facet_type IS NULL OR f.facet_type = p_facet_type
+        GROUP BY f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order
+        HAVING COUNT(r.id) > 0
+        ORDER BY f.facet_type ASC, f.sort_order ASC, f.label ASC;
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+        RAISE;
+    END;
 END;
 $$;
 
--- Safe context expansion for token callers without granting direct SELECT on chunks
-CREATE OR REPLACE FUNCTION knowledgebase.expand_chunk_context_by_token(
-    p_kb_token TEXT,
-    p_document_ids UUID[]
+-- All chunks of the given documents (in order), limited to documents the principal can read.
+CREATE OR REPLACE FUNCTION knowledgebase.expand_context(
+    p_document_ids UUID[],
+    p_kb_token TEXT DEFAULT NULL
 )
 RETURNS TABLE (
     document_id UUID,
@@ -1379,43 +914,32 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
-DECLARE
-    v_tok RECORD;
 BEGIN
-    SELECT * INTO v_tok FROM knowledgebase._validate_kb_token(p_kb_token);
-
-    IF p_document_ids IS NULL OR array_length(p_document_ids, 1) IS NULL THEN
-        RETURN;
-    END IF;
-
-    RETURN QUERY
-    SELECT c.document_id, c.section_id, c.chunk_index, c.content
-    FROM knowledgebase.chunks c
-    JOIN knowledgebase.documents d ON d.id = c.document_id
-    WHERE c.document_id = ANY(p_document_ids)
-      AND (
-          (v_tok.allowed_categories IS NOT NULL AND d.top_level_category = ANY(v_tok.allowed_categories))
-          OR (v_tok.allowed_categories IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
-      )
-      AND (
-          (v_tok.tenant_id IS NOT NULL AND (
-              (d.tenant_id = v_tok.tenant_id AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-              OR (v_tok.include_global AND d.tenant_id IS NULL AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-          ))
-          OR (v_tok.tenant_id IS NULL AND NOT v_tok.allow_all_tenants AND d.tenant_id IS NULL AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-          OR (v_tok.tenant_id IS NULL AND v_tok.allow_all_tenants AND (v_tok.scope_id IS NULL OR d.scope_id = v_tok.scope_id))
-      )
-    ORDER BY c.document_id, c.chunk_index ASC;
+    PERFORM knowledgebase._authorize(p_kb_token);
+    BEGIN
+        RETURN QUERY
+        SELECT c.document_id, c.section_id, c.chunk_index, c.content
+        FROM knowledgebase.chunks c
+        WHERE c.document_id IN (
+            SELECT knowledgebase.readable_document_ids(
+                p_document_ids => COALESCE(p_document_ids, '{}'::uuid[])
+            )
+        )
+        ORDER BY c.document_id, c.chunk_index;
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('knowledgebase.token_hash', '', true);
+        RAISE;
+    END;
 END;
 $$;
 
 
 -- ============================================================================
--- Function Grants: Zero service_role; narrow least-privilege surface
+-- Grants: deny by default, then the public surface.
 -- ============================================================================
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase FROM PUBLIC, anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA knowledgebase REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
@@ -1423,51 +947,34 @@ BEGIN
     END IF;
 END $$;
 
--- Mode 1 (End-user RLS + KB-admin token management): authenticated only
-GRANT EXECUTE ON FUNCTION knowledgebase.is_rls_authenticated() TO authenticated;
+-- Search API: anon (with p_kb_token) and authenticated.
+GRANT EXECUTE ON FUNCTION knowledgebase.search_hybrid(
+    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT,
+    DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
+) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.search_vector(
+    VECTOR, INT, TEXT[], DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
+) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.search_fts(
+    TEXT, INT, TEXT[], TEXT, UUID, UUID, BOOLEAN, TEXT[], TEXT
+) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.get_facets(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.expand_context(UUID[], TEXT) TO anon, authenticated;
+
+-- Used by RLS policies (evaluated as the calling role) and by clients.
+GRANT EXECUTE ON FUNCTION knowledgebase.is_dba() TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.is_kb_admin() TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.list_vector_indexes(UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.build_fts_queries(TEXT, TEXT) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document_row(UUID, UUID, UUID, TEXT, UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document_row(UUID, UUID, UUID, TEXT, UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.can_insert_document(UUID, UUID, UUID, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document_row(UUID, UUID, UUID, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document_row(UUID, UUID, UUID, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document(UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.create_access_token(TEXT, UUID, UUID, BOOLEAN, TEXT[], TIMESTAMPTZ, JSONB) TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.can_manage_facets() TO authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.list_vector_indexes(UUID) TO authenticated;
+
+-- KB-admin token management (checked inside).
+GRANT EXECUTE ON FUNCTION knowledgebase.create_access_token(TEXT, UUID, UUID, BOOLEAN, TEXT[], TIMESTAMPTZ, BOOLEAN, JSONB) TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.revoke_access_token(TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.list_access_tokens(UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase._search_chunks_rls_exec(
-    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
-) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.search_chunks_hybrid_rls(
-    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
-) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.match_chunks_by_embedding_rls(
-    VECTOR, INT, TEXT[], DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
-) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.search_chunks_full_text_rls(
-    TEXT, INT, TEXT[], TEXT, UUID, UUID, BOOLEAN, TEXT[]
-) TO authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.get_navigation_facets_rls(TEXT) TO authenticated;
 
--- Mode 2 (Scoped static API tokens): callable by anon (publishable key only) or authenticated, strictly gated by p_kb_token
-GRANT EXECUTE ON FUNCTION knowledgebase.search_chunks_hybrid_by_token(
-    TEXT, TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
-) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.match_chunks_by_embedding_by_token(
-    TEXT, VECTOR, INT, TEXT[], DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT
-) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.search_chunks_full_text_by_token(
-    TEXT, TEXT, INT, TEXT[], TEXT, UUID, UUID, BOOLEAN, TEXT[]
-) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.get_navigation_facets_by_token(TEXT, TEXT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.expand_chunk_context_by_token(TEXT, UUID[]) TO anon, authenticated;
-
--- Internal helpers & index DDL remain DBA-only (postgres / supabase_admin).
-REVOKE ALL ON FUNCTION knowledgebase.hash_access_token(TEXT) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION knowledgebase._validate_kb_token(TEXT) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION knowledgebase._search_chunks_hybrid_core(
-    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, BOOLEAN, UUID, UUID, UUID, BOOLEAN, TEXT[], BOOLEAN
-) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION knowledgebase.ensure_vector_index(INT, UUID, INT, INT) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION knowledgebase.drop_vector_index(INT, UUID) FROM PUBLIC, anon, authenticated;
+-- Everything else (_authorize, active_token, has_permission*, readable_document_ids,
+-- hash_access_token, build_fts_queries, ensure/drop_vector_index, triggers) is internal.

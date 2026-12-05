@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from supabase_easy_rag.core.client import EasyRagClient
+from supabase_easy_rag.client import EasyRagClient
 from supabase_easy_rag.ingestion.syncer import DocumentSyncer
 
 
@@ -63,57 +63,6 @@ class TestMultitenancyScopedIngestion(unittest.TestCase):
             )
 
             self.assertEqual(res["status"], "completed")
-
-    def test_client_for_user_preserves_and_overrides_scope(self):
-        client = EasyRagClient(
-            supabase_url="https://example.supabase.co",
-            supabase_key="anon-key-123",
-            tenant_id=self.tenant_id,
-            scope_id=self.scope_id,
-            include_global=True,
-        )
-
-        self.assertEqual(client.tenant_id, self.tenant_id)
-        self.assertEqual(client.scope_id, self.scope_id)
-        self.assertTrue(client.include_global)
-
-        # for_user inheriting scope
-        user_client = client.for_user(user_jwt="jwt.token.abc")
-        self.assertEqual(user_client.tenant_id, self.tenant_id)
-        self.assertEqual(user_client.scope_id, self.scope_id)
-        self.assertTrue(user_client.include_global)
-        self.assertEqual(user_client.user_jwt, "jwt.token.abc")
-
-        # for_user overriding scope
-        custom_tenant = "99999999-9999-9999-9999-999999999999"
-        custom_user_client = client.for_user(
-            user_jwt="jwt.token.abc",
-            tenant_id=custom_tenant,
-            scope_id=None,
-            include_global=False,
-        )
-        self.assertEqual(custom_user_client.tenant_id, custom_tenant)
-        self.assertIsNone(custom_user_client.scope_id)
-        self.assertFalse(custom_user_client.include_global)
-
-    def test_schema_and_migration_do_not_bind_tenant_id_to_auth_users_and_fail_closed(self):
-        repo_root = Path(__file__).resolve().parent.parent
-        schema_sql = (repo_root / "sql" / "01_schema.sql").read_text(encoding="utf-8")
-        mig_sql = (
-            repo_root
-            / "supabase"
-            / "migrations"
-            / "20261205000001_knowledgebase_schema.sql"
-        ).read_text(encoding="utf-8")
-
-        self.assertNotIn("tenant_id UUID REFERENCES auth.users(id)", schema_sql)
-        for sql in (schema_sql, mig_sql):
-            self.assertNotIn("api.has_permission", sql)
-            self.assertIn("to_regprocedure('api.has_access(uuid, text, uuid[], text)')", sql)
-            self.assertIn("to_regprocedure('api.access_level(uuid, text, uuid[])')", sql)
-            self.assertIn("to_regprocedure('api.can_read_global_scope(uuid)')", sql)
-            self.assertNotIn("EXCEPTION WHEN OTHERS THEN\n                NULL;", sql)
-            self.assertNotIn("EXCEPTION WHEN OTHERS THEN\n            NULL;", sql)
 
     def test_syncer_scopes_existing_lookup_and_uses_current_doc_chunk_count(self):
         from supabase_easy_rag.core.models import ParsedDocument

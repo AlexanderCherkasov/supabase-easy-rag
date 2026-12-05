@@ -9,10 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 from supabase_easy_rag.core.models import ParsedDocument
-from supabase_easy_rag.indexes.manager import AsyncIndexManager, IndexManager
 from supabase_easy_rag.ingestion.syncer import DocumentSyncer
 from supabase_easy_rag.providers.base import BaseEmbeddingProvider
-from supabase_easy_rag.retrieval.engine import RetrievalEngine
 
 
 class DummyProvider(BaseEmbeddingProvider):
@@ -25,32 +23,16 @@ class DummyProvider(BaseEmbeddingProvider):
 
 def _get_postgres_conn_info() -> Optional[Dict[str, str]]:
     url_str = os.environ.get("POSTGRES_URL") or os.environ.get("DATABASE_URL")
-    if url_str:
-        parsed = urlparse(url_str)
-        return {
-            "host": parsed.hostname or "localhost",
-            "port": str(parsed.port or 5432),
-            "user": parsed.username or "postgres",
-            "password": parsed.password or "postgres",
-            "dbname": (parsed.path or "/postgres").lstrip("/"),
-        }
-
-    for candidate_port in ["54322", "5432"]:
-        info = {
-            "host": "127.0.0.1",
-            "port": candidate_port,
-            "user": "postgres",
-            "password": "postgres",
-            "dbname": "postgres",
-        }
-        try:
-            res = _run_psql_query("SELECT 1;", info)
-            if res.returncode == 0:
-                return info
-        except Exception:
-            pass
-
-    return None
+    if not url_str:
+        return None
+    parsed = urlparse(url_str)
+    return {
+        "host": parsed.hostname or "localhost",
+        "port": str(parsed.port or 5432),
+        "user": parsed.username or "postgres",
+        "password": parsed.password or "postgres",
+        "dbname": (parsed.path or "/postgres").lstrip("/"),
+    }
 
 
 def _run_psql_query(sql: str, conn_info: Dict[str, str]) -> subprocess.CompletedProcess:
@@ -124,58 +106,6 @@ class TestDynamicVectorDimensionsUnit(unittest.TestCase):
 
             self.assertIsNotNone(chunk_payloads)
             self.assertEqual(chunk_payloads[0]["metadata"]["model"], "Qwen/Qwen3-Embedding-0.6B")
-
-    def test_retrieval_engine_forwards_model_name(self):
-        mock_postgrest = MagicMock()
-        mock_rpc = MagicMock()
-        mock_postgrest.schema.return_value.rpc.return_value = mock_rpc
-        mock_rpc.execute.return_value.data = []
-
-        provider = DummyProvider("Qwen/Qwen3-Embedding-0.6B")
-        engine = RetrievalEngine(
-            postgrest_client=mock_postgrest,
-            embedding_provider=provider,
-        )
-
-        engine.search_vector(
-            query="test query",
-            model_name="custom-override-model",
-        )
-
-        called_fn, called_params = mock_postgrest.schema.return_value.rpc.call_args[0]
-        self.assertEqual(called_fn, "match_chunks_by_embedding_rls")
-        self.assertEqual(called_params.get("p_model_name"), "custom-override-model")
-
-    def test_index_manager_is_read_only_sync_and_async(self):
-        mock_postgrest = MagicMock()
-        mock_rpc = MagicMock()
-        mock_postgrest.schema.return_value.rpc.return_value = mock_rpc
-        mock_rpc.execute.return_value.data = [
-            {"index_name": "idx_kb_chunks_hnsw_g_1024", "tenant_id": None, "dimension": 1024, "is_global": True, "index_def": "..."}
-        ]
-
-        mgr = IndexManager(postgrest_client=mock_postgrest)
-        indexes = mgr.list_vector_indexes()
-        self.assertEqual(len(indexes), 1)
-        self.assertEqual(indexes[0]["dimension"], 1024)
-        self.assertFalse(hasattr(mgr, "ensure_vector_index"))
-        self.assertFalse(hasattr(mgr, "drop_vector_index"))
-
-        async def run_async_test():
-            mock_async_postgrest = MagicMock()
-            mock_async_rpc = MagicMock()
-            mock_async_postgrest.schema.return_value.rpc.return_value = mock_async_rpc
-            mock_async_rpc.execute = AsyncMock(return_value=MagicMock(data=[
-                {"index_name": "idx_kb_chunks_hnsw_g_1024", "dimension": 1024}
-            ]))
-
-            async_mgr = AsyncIndexManager(postgrest_client=mock_async_postgrest)
-            res_async = await async_mgr.list_vector_indexes()
-            self.assertEqual(len(res_async), 1)
-            self.assertFalse(hasattr(async_mgr, "ensure_vector_index"))
-            self.assertFalse(hasattr(async_mgr, "drop_vector_index"))
-
-        asyncio.run(run_async_test())
 
 
 class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
@@ -286,6 +216,8 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
                 BEGIN;
                 SET LOCAL ROLE authenticated;
                 SET LOCAL "request.jwt.claim.sub" = '{user_id}';
+                -- Global KB is deny-by-default since 0.7.0: this reader is explicitly entitled.
+                SET LOCAL "request.jwt.claims" = '{{"sub": "{user_id}", "app_metadata": {{"is_kb_admin": true}}}}';
                 {inner}
                 COMMIT;
                 """,
@@ -294,7 +226,7 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
 
         q_1024 = "[" + ", ".join(["0.02"] * 1024) + "]"
         res_s1024 = _as_auth(
-            f"SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding_rls(p_query_embedding => '{q_1024}'::vector, p_match_count => 5);"
+            f"SELECT document_title, vector_score FROM knowledgebase.search_vector(p_query_embedding => '{q_1024}'::vector, p_match_count => 5);"
         )
         self.assertEqual(res_s1024.returncode, 0, f"1024 search failed: {res_s1024.stderr}")
         self.assertIn("Qwen 1024 Doc", res_s1024.stdout)
@@ -302,21 +234,21 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
 
         q_1536 = "[" + ", ".join(["0.01"] * 1536) + "]"
         res_s1536 = _as_auth(
-            f"SELECT document_title, vector_score FROM knowledgebase.match_chunks_by_embedding_rls(p_query_embedding => '{q_1536}'::vector, p_match_count => 5);"
+            f"SELECT document_title, vector_score FROM knowledgebase.search_vector(p_query_embedding => '{q_1536}'::vector, p_match_count => 5);"
         )
         self.assertEqual(res_s1536.returncode, 0, f"1536 search failed: {res_s1536.stderr}")
         self.assertIn("OpenAI 1536 Doc", res_s1536.stdout)
         self.assertNotIn("Qwen 1024 Doc", res_s1536.stdout)
 
         res_mfilter = _as_auth(
-            f"SELECT document_title FROM knowledgebase.match_chunks_by_embedding_rls(p_query_embedding => '{q_1024}'::vector, p_match_count => 5, p_model_name => 'text-embedding-3-small');"
+            f"SELECT document_title FROM knowledgebase.search_vector(p_query_embedding => '{q_1024}'::vector, p_match_count => 5, p_model_name => 'text-embedding-3-small');"
         )
         self.assertEqual(res_mfilter.returncode, 0, res_mfilter.stderr)
         self.assertNotIn("Qwen 1024 Doc", res_mfilter.stdout)
         self.assertNotIn("OpenAI 1536 Doc", res_mfilter.stdout)
 
         res_hyb = _as_auth(
-            f"SELECT document_title, hybrid_score FROM knowledgebase.search_chunks_hybrid_rls(p_query => 'Qwen 1024', p_query_embedding => '{q_1024}'::vector, p_match_count => 5);"
+            f"SELECT document_title, hybrid_score FROM knowledgebase.search_hybrid(p_query => 'Qwen 1024', p_query_embedding => '{q_1024}'::vector, p_match_count => 5);"
         )
         self.assertEqual(res_hyb.returncode, 0, f"Hybrid search failed: {res_hyb.stderr}")
         self.assertIn("Qwen 1024 Doc", res_hyb.stdout)

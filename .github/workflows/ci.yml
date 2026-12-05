@@ -28,7 +28,7 @@ jobs:
 
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout code
@@ -58,17 +58,17 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      - name: Run Test Suite (Offline Unit + Adversarial RLS + Filtered ANN + Real Postgres Integration)
+      - name: Run Test Suite (Unit + Access Model Matrix + Dynamic Dimensions + Live Ablations)
         env:
           CI: "true"
           POSTGRES_URL: "postgresql://postgres:postgres@localhost:5432/postgres"
           SUPABASE_URL: "http://localhost:54321"
-          SUPABASE_ANON_KEY: "dummy-anon-key"
+          SUPABASE_PUBLISHABLE_KEY: "sb_publishable_dummy"
           OPENAI_API_KEY: "sk-dummy-key"
           LLM_API_KEY: "sk-dummy-key"
           EMBEDDING_API_KEY: "sk-dummy-key"
         run: |
-          python -m unittest discover tests -v
+          pytest tests/ -v
 
       - name: Run Retrieval Ablation Study (Vector vs FTS vs Hybrid RRF)
         run: |

@@ -21,32 +21,16 @@ from urllib.parse import urlparse
 
 def _get_postgres_conn_info() -> Optional[Dict[str, str]]:
     url_str = os.environ.get("POSTGRES_URL") or os.environ.get("DATABASE_URL")
-    if url_str:
-        parsed = urlparse(url_str)
-        return {
-            "host": parsed.hostname or "localhost",
-            "port": str(parsed.port or 5432),
-            "user": parsed.username or "postgres",
-            "password": parsed.password or "postgres",
-            "dbname": (parsed.path or "/postgres").lstrip("/"),
-        }
-
-    for candidate_port in ["54322", "5432"]:
-        info = {
-            "host": "127.0.0.1",
-            "port": candidate_port,
-            "user": "postgres",
-            "password": "postgres",
-            "dbname": "postgres",
-        }
-        try:
-            res = _run_psql_query("SELECT 1;", info)
-            if res.returncode == 0 and _extract_scalar(res.stdout) == "1":
-                return info
-        except Exception:
-            pass
-
-    return None
+    if not url_str:
+        return None
+    parsed = urlparse(url_str)
+    return {
+        "host": parsed.hostname or "localhost",
+        "port": str(parsed.port or 5432),
+        "user": parsed.username or "postgres",
+        "password": parsed.password or "postgres",
+        "dbname": (parsed.path or "/postgres").lstrip("/"),
+    }
 
 
 def _run_psql_query(sql: str, conn_info: Dict[str, str]) -> subprocess.CompletedProcess:
@@ -167,6 +151,8 @@ class TestLiveAblationsE2E(unittest.TestCase):
             BEGIN;
             SET LOCAL ROLE authenticated;
             SET LOCAL "request.jwt.claim.sub" = '{self.USER_ID}';
+            -- Global KB is deny-by-default since 0.7.0: this reader is explicitly entitled.
+            SET LOCAL "request.jwt.claims" = '{{"sub": "{self.USER_ID}", "app_metadata": {{"is_kb_admin": true}}}}';
             {inner_sql}
             COMMIT;
             """,
@@ -175,7 +161,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
 
     def test_ablation_1_vector_only_vs_fts_on_semantic_query(self):
         vec_sql = """
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
+        SELECT document_title FROM knowledgebase.search_hybrid(
             p_query := 'cognitive decision making'::text,
             p_query_embedding := array_cat(array_fill(1.0, ARRAY[768]), array_fill(0.0, ARRAY[768]))::vector,
             p_vector_weight := 1.0,
@@ -188,7 +174,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
         self.assertIn("Automated Machine Intelligence", res_vec.stdout)
 
         fts_sql = """
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
+        SELECT document_title FROM knowledgebase.search_hybrid(
             p_query := 'quantum cryptography protocol'::text,
             p_query_embedding := NULL::vector,
             p_facet_keys := ARRAY['test_ai', 'test_databases'],
@@ -203,7 +189,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
 
     def test_ablation_2_fts_only_vs_vector_on_exact_code_query(self):
         fts_sql = """
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
+        SELECT document_title FROM knowledgebase.search_hybrid(
             p_query := 'ERR_CONN_REFUSED_503'::text,
             p_query_embedding := NULL::vector,
             p_vector_weight := 0.0,
@@ -218,7 +204,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
     def test_ablation_3_hybrid_rrf_fusion(self):
         hybrid_sql = """
         SELECT document_title, hybrid_score, vector_rank, text_rank
-        FROM knowledgebase.search_chunks_hybrid_rls(
+        FROM knowledgebase.search_hybrid(
             p_query := 'pgvector semantic search'::text,
             p_query_embedding := array_cat(array_fill(0.5, ARRAY[768]), array_fill(0.5, ARRAY[768]))::vector,
             p_vector_weight := 1.0,
@@ -232,7 +218,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
 
     def test_ablation_4_rrf_weighting_variants(self):
         vec_dominant_sql = """
-        SELECT hybrid_score FROM knowledgebase.search_chunks_hybrid_rls(
+        SELECT hybrid_score FROM knowledgebase.search_hybrid(
             p_query := 'pgvector'::text,
             p_query_embedding := array_cat(array_fill(0.5, ARRAY[768]), array_fill(0.5, ARRAY[768]))::vector,
             p_vector_weight := 5.0,
@@ -247,7 +233,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
 
     def test_ablation_5_filtered_ann_facets(self):
         facet_sql = """
-        SELECT document_title FROM knowledgebase.search_chunks_hybrid_rls(
+        SELECT document_title FROM knowledgebase.search_hybrid(
             p_query := 'neural reasoning'::text,
             p_query_embedding := array_cat(array_fill(1.0, ARRAY[768]), array_fill(0.0, ARRAY[768]))::vector,
             p_facet_keys := ARRAY['test_databases'],
@@ -260,7 +246,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
 
     def test_ablation_6_min_vector_similarity_cutoff(self):
         cutoff_sql = """
-        SELECT count(*) FROM knowledgebase.match_chunks_by_embedding_rls(
+        SELECT count(*) FROM knowledgebase.search_vector(
             p_query_embedding := array_cat(array_fill(0.0, ARRAY[768]), array_fill(-1.0, ARRAY[768]))::vector,
             p_min_vector_similarity := 0.5,
             p_match_count := 5

@@ -38,7 +38,11 @@ uv run python eval/benchmark.py --output ./eval/custom_output
 ```
 eval/
 ├── README.md                 # This documentation
-├── benchmark.py              # Unified evaluation and benchmarking CLI
+├── ablation_study.py         # Offline RRF / weighting ablation study
+├── benchmark.py              # Unified multilingual TyDi QA benchmark CLI
+├── local_postgres_eval.py    # Live local PostgreSQL + pgvector eval (search_vector / search_fts / search_hybrid)
+├── cloud_supabase_eval.py    # Live Supabase Cloud eval
+├── qwen_mlx_local_eval.py    # Apple Silicon MLX local embedding eval
 ├── corpora/
 │   └── fetch_tydiqa.py       # Google Research TyDi QA dataset fetcher
 └── output/

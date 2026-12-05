@@ -3,7 +3,7 @@ supabase-easy-rag: Production-ready Hybrid RAG engine for Supabase.
 """
 
 from supabase_easy_rag.config import EasyRagConfig, get_config
-from supabase_easy_rag.core.client import AsyncEasyRagClient, EasyRagClient
+from supabase_easy_rag.client import AsyncEasyRagClient, EasyRagClient, SearchOptions
 from supabase_easy_rag.core.exceptions import (
     EasyRagAccessError,
     EasyRagConfigurationError,
@@ -16,7 +16,7 @@ from supabase_easy_rag.core.models import (
     SectionDefinition,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.9.0"
 
 
 __all__ = [
@@ -28,6 +28,7 @@ __all__ = [
     "EasyRagError",
     "FacetDefinition",
     "ParsedDocument",
+    "SearchOptions",
     "SearchResult",
     "SectionDefinition",
     "get_config",

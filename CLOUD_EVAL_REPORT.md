@@ -4,7 +4,7 @@ Comprehensive empirical evaluation conducted against **Live Supabase Cloud Proje
 
 **Generated**: `2026-08-20 14:01:40`  
 **Environment**: Supabase Cloud PostgreSQL 17.6 + pgvector (`HNSW` cosine index + `GIN` weighted search_vector)  
-**Execution Context**: Live PostgreSQL RPCs (`match_chunks_by_embedding`, `search_chunks_full_text`, `search_chunks_hybrid`) via Supabase CLI Management Engine
+**Execution Context**: Live PostgreSQL RPCs (`search_vector`, `search_fts`, `search_hybrid`) via Supabase CLI Management Engine
 
 ---
 

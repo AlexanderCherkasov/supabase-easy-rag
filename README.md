@@ -1,7 +1,7 @@
 # Supabase Easy RAG
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://python.org)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://python.org)
 [![PostgreSQL 16+](https://img.shields.io/badge/PostgreSQL-16%2B%20%2F%2017-336791.svg)](https://supabase.com)
 [![pgvector HNSW](https://img.shields.io/badge/pgvector-HNSW-green.svg)](https://github.com/pgvector/pgvector)
 [![CI Postgres Live](https://img.shields.io/badge/CI-Postgres%2016%20%2B%20pgvector-success.svg)](.github/workflows/ci.yml)
@@ -26,11 +26,11 @@ pip install supabase-easy-rag
 supabase db push
 ```
 
-#### Option B: Via SQL Editor or CLI Export
+#### Option B: Export migrations into another Supabase project
 ```bash
-easy-rag init-sql --output ./migrations --dimensions 1536
+easy-rag init-sql --output ./supabase/migrations
+supabase db push
 ```
-Apply `01_schema.sql` and `02_functions.sql` in the Supabase SQL Editor.
 
 ### 3. Configure Environment Variables (`.env`)
 
@@ -47,7 +47,7 @@ OPENAI_API_KEY="sk-..."
 ```python
 from supabase_easy_rag import EasyRagClient
 
-# Pass the end-user JWT for automatic RLS tenant isolation
+# Signed-in user: access follows their roles (see Access Model)
 client = EasyRagClient(user_jwt="eyJhbGci...")
 
 # 1. Sync markdown knowledge base in parallel (SHA-256 incremental)
@@ -55,7 +55,7 @@ client.sync_directory("./docs", max_workers=8)
 
 # 2. Search with Hybrid RRF & Parent-Context Expansion
 results = client.search_hybrid(
-    query="PostgreSQL connection pooling guidelines",
+    "PostgreSQL connection pooling guidelines",
     match_count=5,
     candidate_count=50,
     rrf_k=60,
@@ -90,9 +90,11 @@ Empirical evaluation against the **Google Research TyDi QA** multilingual gold-s
 
 | Component | Metric | Value | Details |
 | :--- | :--- | :---: | :--- |
-| **Hybrid SQL Query Latency** | Mean | **21.34 ms** |  |
-| | p50 | **21.42 ms** |  |
-| | p95 | **22.09 ms** |  |
+| **Token Hybrid Search** (`anon + kb_live_`) | p50 / p95 | **3.0–3.5 ms** / 8.1 ms | 3,000 × 1536d chunks, 400 scopes, HNSW + GIN |
+| **Token Vector Search** (`anon + kb_live_`) | p50 / p95 | **0.89–0.94 ms** / 1.8 ms | Partial HNSW cosine index scan |
+| **Token FTS Search** (`anon + kb_live_`) | p50 / p95 | **1.32–1.52 ms** / 1.5 ms | Weighted GIN `tsvector` scan |
+| **Context Expansion** (`expand_context`) | p50 / p95 | **0.25 ms** / 0.28 ms | 5 documents / 25 chunks |
+| **User RLS Hybrid Search** (1 patient scope + global) | p50 / p95 | **9.57 ms** / 12.7 ms | Pre-filtered `readable_document_ids()` |
 | **Ingestion & Verification** | Throughput | **651.5 docs/sec** | 4,488 documents verified via SHA-256 in **6.89s** (16 workers) |
 
 
@@ -128,152 +130,160 @@ Empirical evaluation against the **Google Research TyDi QA** multilingual gold-s
 
 ## 💻 Python SDK Usage
 
-### 1. Hybrid Search with Parent-Context Expansion
+### 1. Search as a user or as an agent
 
 ```python
 from supabase_easy_rag import EasyRagClient
 
-# Pass the end-user JWT for automatic RLS tenant isolation
+# A signed-in Supabase Auth user: reads what their roles allow.
 client = EasyRagClient(user_jwt="eyJhbGci...")
 
-# Search by dense chunk, expand to full parent section for LLM context
-results = client.search_hybrid(
-    query="PostgreSQL connection pooling guidelines",
-    match_count=5,
-    candidate_count=50,
-    rrf_k=60,
-    expand_context="section",  # "section" or "document"
-)
+# A headless agent: reads what its kb_live_ token allows. No user JWT is sent.
+agent = client.for_token("kb_live_...")
 
+results = client.search_hybrid(
+    "PostgreSQL connection pooling guidelines",
+    match_count=5,
+    tenant_id="…",              # optional filter: narrows, never widens access
+    expand_context="section",   # "section" | "document" | None
+)
 for item in results:
     print(f"[{item.final_score:.4f}] {item.document_title} > {item.section_title}")
-    print(item.effective_text[:200] + "...")
+    print(item.effective_text[:200])
 ```
 
-### 2. High-Throughput Parallel Directory Ingestion
+`search_hybrid`, `search_vector` and `search_fts` take the same keyword options (`SearchOptions`):
+`kb_token`, `match_count`, `facet_keys`, `candidate_count`, `rrf_k`, `vector_weight`, `text_weight`,
+`fts_config`, `min_vector_similarity`, `ef_search`, `tenant_id`, `scope_id`, `include_global`,
+`allowed_categories`, `model_name`, `expand_context`. Other methods: `get_facets`, `create_token`,
+`revoke_token`, `list_tokens`, `list_vector_indexes`, `sync_directory`.
+
+### 2. Parallel directory ingestion
 
 ```python
-# Sync a directory of Markdown documents with 8 parallel workers
-sync_stats = client.sync_directory(
-    directory_path="./knowledgebase_docs",
-    batch_size=30,
-    max_workers=8,
-    enable_chunking=True,
-    chunk_size=800,
-    chunk_overlap=100,
-)
-
-print(f"Synced {sync_stats['total_files']} files in parallel.")
+stats = client.sync_directory("./knowledgebase_docs", batch_size=30, max_workers=8)
 ```
 
-### 3. Asynchronous Client (FastAPI / Async Runtimes)
+### 3. Async client
+
+`AsyncEasyRagClient` has the same search, facet, token and index methods (no ingestion):
 
 ```python
 from supabase_easy_rag import AsyncEasyRagClient
 
-async_client = AsyncEasyRagClient()
-
-results = await async_client.search_hybrid(
-    query="Distributed consensus election timeouts",
-    match_count=3,
-)
+results = await AsyncEasyRagClient(user_jwt=jwt).search_hybrid("election timeouts", match_count=3)
 ```
 
-### 4. Dynamic Vector Dimensions & Partial Index Management
+### 4. Vector dimensions and indexes
 
-PostgreSQL `chunks.embedding` uses unconstrained `VECTOR` with partial HNSW indexes partitioned by `(tenant_id, dimension)`:
+`chunks.embedding` is an unconstrained `VECTOR`; partial HNSW indexes exist per `(tenant, dimension)`.
+Creating or dropping them is DBA-only SQL:
 
-```python
-# List active vector indexes across tenants and dimensions
-indexes = client.indexes.list_vector_indexes()
-
-# Ensure an HNSW index for Qwen3 1024-dim or OpenAI 1536-dim
-client.indexes.ensure_vector_index(dimension=1024, m=16, ef_construction=64)
-
-# Drop an obsolete vector index
-client.indexes.drop_vector_index(dimension=768)
+```sql
+SELECT knowledgebase.ensure_vector_index(1024);              -- global
+SELECT knowledgebase.ensure_vector_index(1024, '<tenant>');  -- per tenant
+SELECT knowledgebase.drop_vector_index(768);
 ```
 
-### 5. Apple Silicon MLX Local Embedding Provider
+`client.list_vector_indexes()` lists them.
 
-Accelerated on-device embeddings with Apple Metal and INT8/BF16 quantization:
+### 5. Apple Silicon MLX local embeddings
 
 ```python
 from supabase_easy_rag.providers.mlx_provider import MlxQwenEmbeddingProvider
 
-# Run Qwen3-Embedding-0.6B locally on Apple Silicon
-mlx_provider = MlxQwenEmbeddingProvider(
-    model_path_or_repo="Qwen/Qwen3-Embedding-0.6B",
-    quantize_int8=True,
-    use_bf16=True,
-)
-
-client = EasyRagClient(embedding_provider=mlx_provider)
+client = EasyRagClient(embedding_provider=MlxQwenEmbeddingProvider("Qwen/Qwen3-Embedding-0.6B", quantize_int8=True))
 ```
 
 ---
 
-## 🧪 Local Docker & CI Testing
-
-Run the full integration test suite (89 tests) against a local PostgreSQL container with pgvector:
+## 🧪 Tests
 
 ```bash
-# 1. Start local Postgres test container:
 docker compose -f docker-compose.test.yml up -d
-
-# 2. Run the complete test suite:
-POSTGRES_URL="postgresql://postgres:postgres@localhost:5432/postgres" pytest tests/ -v
+POSTGRES_URL="postgresql://postgres:postgres@localhost:5432/postgres" pytest tests/
 ```
+
+`tests/test_access_model_live.py` runs the full permission matrix (users by role, tokens, writes,
+grants) against a real Postgres with a supabase-multitenancy stub.
 
 ---
 
 ## 🛠️ CLI Commands
 
 ```bash
-# Export migration files
-easy-rag init-sql --output ./migrations
-
-# Sync directory of documents under RLS (uses --user-jwt or SUPABASE_USER_JWT)
-easy-rag sync ./docs --user-jwt "<SUPABASE_USER_JWT>"
-
-# Execute test query under RLS (--user-jwt) or scoped static API token (--kb-token)
-easy-rag query "What is distributed erasure coding?" --user-jwt "<SUPABASE_USER_JWT>" --mode hybrid --count 5
-easy-rag query "What is distributed erasure coding?" --kb-token "kb_live_..." --mode hybrid --count 5
-
-# Manage scoped static API tokens via KB-admin RPCs (requires app_metadata.is_kb_admin=true; ZERO service_role)
-easy-rag create-token "External Partner Agent" --user-jwt "<KB_ADMIN_JWT>" --tenant-id <UUID> --allowed-category guides
+easy-rag init-sql --output ./supabase/migrations
+easy-rag sync ./docs --user-jwt "<USER_JWT>"
+easy-rag query "erasure coding" --user-jwt "<USER_JWT>" --mode hybrid --count 5
+easy-rag query "erasure coding" --kb-token "kb_live_..." --mode hybrid --count 5
+easy-rag create-token "Partner agent" --user-jwt "<KB_ADMIN_JWT>" --tenant-id <UUID> --allowed-category guides
 easy-rag list-tokens --user-jwt "<KB_ADMIN_JWT>"
-easy-rag revoke-token "External Partner Agent" --user-jwt "<KB_ADMIN_JWT>"
-
-# Inspect active partial HNSW vector indexes (read-only under authenticated RLS)
-easy-rag list-indexes --user-jwt "<SUPABASE_USER_JWT>" [--tenant-id <UUID>]
+easy-rag revoke-token "Partner agent" --user-jwt "<KB_ADMIN_JWT>"
+easy-rag list-indexes --user-jwt "<USER_JWT>"
 ```
 
-### Zero-`service_role` Security Model (RLS + Scoped API Tokens)
+---
 
-`supabase-easy-rag` has **zero `service_role` privileges** on the `knowledgebase` schema and rejects `service_role` / `sb_secret_*` keys at the SDK boundary. It supports two least-privilege access modes using only `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY`:
+## 🔐 Access Model
 
-1. **End-user RLS (`user_jwt` -> `*_rls` RPCs):**
-   - **Global KB read entitlement by scope**: define `api.can_read_global_scope(p_scope_id UUID) RETURNS BOOLEAN`.
-   - **Global KB read entitlement by category**: define `api.can_read_global_category(p_category TEXT) RETURNS BOOLEAN`.
-   - **Global KB admin ingestion**: grant an admin Supabase Auth user `app_metadata.is_kb_admin = true` or define `api.can_write_global_scope(p_scope_id UUID) RETURNS BOOLEAN`.
-2. **Scoped Static API Tokens (`kb_token` -> `*_by_token` RPCs) for external integrations / headless agents:**
-   - Caller sends only `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` + `p_kb_token` (`kb_live_...`) to narrow `SECURITY DEFINER` RPCs (`search_chunks_hybrid_by_token`, `match_chunks_by_embedding_by_token`, `search_chunks_full_text_by_token`, `get_navigation_facets_by_token`, `expand_chunk_context_by_token`).
-   - `knowledgebase.access_tokens` is completely locked down from `anon`, `authenticated`, and `service_role`; only SHA-256 hashes are stored, and tokens are hard-locked to their `tenant_id`, `scope_id`, `include_global`, and `allowed_categories`.
-   - Tokens are created, listed, and revoked exclusively via KB-admin RPCs (`create_access_token`, `list_access_tokens`, `revoke_access_token`) by users with `app_metadata.is_kb_admin = true` (or optional `api.can_manage_kb_tokens()`).
-3. **Index DDL**: `knowledgebase.ensure_vector_index` / `drop_vector_index` are DBA-only (`postgres` / `supabase_admin` via SQL migrations or `psql`).
+One rule decides every read: `knowledgebase.can_read_document_row(tenant_id, scope_id, owner_id, category)`.
+Table RLS policies and all search RPCs use it; nothing else grants access. No `service_role` is
+used or accepted (`sb_secret_*` and `service_role` JWTs are rejected by the SDK; the schema grants
+`service_role` nothing).
+
+**Principal.** Each call runs as exactly one principal:
+
+| Principal | How | Notes |
+|---|---|---|
+| `kb_live_` token | `p_kb_token` / `kb_token` | Wins if present; a user JWT sent with it is ignored. Read-only. |
+| Supabase Auth user | `Authorization: Bearer <user JWT>` | Used when no token is passed. |
+| DBA | direct `postgres` / `supabase_admin` connection | Maintenance only. |
+
+Anonymous calls without a token fail with `Authentication required`.
+
+**User rules** (roles come from supabase-multitenancy):
+
+| Document | Readable when |
+|---|---|
+| any | `app_metadata.is_kb_admin = true` |
+| category `system` | `knowledgebase.system.read` in the document's tenant |
+| owned by the caller | always |
+| tenant document | `knowledgebase.read` in that tenant (and scope) |
+| global, no owner | `knowledgebase.global.read` in any tenant — or, if defined, the app hook `api.can_read_global_kb(scope_id uuid, category text)` decides instead |
+| someone else's personal (global with owner) | never |
+
+Without supabase-multitenancy users read only their own documents.
+
+**Token rules** (fixed when the token is created by a KB admin with `create_access_token`):
+`tenant_id` or `all_tenants`, optional `scope_id`, `include_global`, optional `allowed_categories`
+(without it, `system` is excluded). Tokens never read personal documents and never write.
+
+**Writes:** KB admin anywhere; `knowledgebase.ingest` for tenant documents; `knowledgebase.system.write`
+for `system`; otherwise only the caller's own personal documents. Facet taxonomy: KB admin or
+`knowledgebase.ingest` in some tenant.
+
+**Public RPCs** (`anon` + `authenticated`; each takes optional `p_kb_token`):
+`search_hybrid`, `search_vector`, `search_fts`, `get_facets`, `expand_context`.
+Search filters (`p_tenant_id`, `p_scope_id`, `p_include_global`, `p_allowed_categories`, `p_facet_keys`)
+only narrow; `system` is excluded unless listed in `p_allowed_categories`.
+
+**KB-admin RPCs:** `create_access_token`, `list_access_tokens`, `revoke_access_token`.
 
 ---
 
 ## ⚙️ Architecture & Implementation Details
 
-- **Dynamic Vector Dimensions**: `knowledgebase.chunks.embedding` is stored as unconstrained `VECTOR`. Partial HNSW indexes (`idx_kb_chunks_hnsw_g_<dim>` and `idx_kb_chunks_hnsw_t_<tenant>_<dim>`) provide maximum query performance without dimension constraint errors.
-- **Two-Stage Hybrid Fusion**: Independent candidate pools are retrieved via indexed scans (`HNSW` for vector distance, `GIN` for full-text match) and fused using Reciprocal Rank Fusion:
+- **Single Canonical Migration Source (`supabase/migrations/`)**: Deployed directly with `supabase db push` (or exported via `easy-rag init-sql --output ./supabase/migrations`). Both migration files (`20261205000001_knowledgebase_schema.sql` and `20261205000002_knowledgebase_functions.sql`) are idempotent and contain zero legacy compatibility shims.
+- **Unified Principal & Pre-Filtered ACL**: Every read decision is defined in `knowledgebase.can_read_document_row()`. Search RPCs push caller narrowing filters (`p_tenant_id`, `p_scope_id`, `p_include_global`, `p_allowed_categories`, `p_facet_keys`, `p_document_ids`) into `knowledgebase.readable_document_ids()` so token and scoped user queries never scan unrelated tenants or scopes. Token GUC state (`knowledgebase.token_hash`) is cleared before every RPC returns or errors.
+- **Zero `service_role` Surface**: All `service_role` privileges are revoked from the `knowledgebase` schema, tables, sequences, and functions; the Python SDK (`supabase_easy_rag/client.py`) rejects `sb_secret_*` and `service_role` JWTs at construction time.
+- **Facet Isolation**: `get_facets()` joins against `readable_document_ids()` with `HAVING COUNT(*) > 0` so tenants and scoped tokens never see zero-count facet names from other tenants.
+- **Dynamic Vector Dimensions (`halfvec` HNSW)**: `knowledgebase.chunks.embedding` is stored as unconstrained `VECTOR`, while partial HNSW indexes (`idx_kb_chunks_hnsw_g_<dim>` for global KB and `idx_kb_chunks_hnsw_t_<tenant>_<dim>` per tenant) use `halfvec` (`halfvec_cosine_ops`), halving index RAM with negligible recall impact. Search dispatches explicitly on `c.tenant_id` so Postgres hits the matching partial HNSW indexes directly (no duplicate global `all_*` index).
+- **Zero Per-SELECT Write Contention**: Token validation reads `access_tokens`, throttles `last_used_at` updates to at most once every 5 minutes, and records audit rows only for token lifecycle events (`created`, `revoked`).
+- **Two-Stage Hybrid Fusion**: Independent candidate pools are retrieved via indexed scans (`HNSW` for vector distance, `GIN` for strict full-text match — skipping expensive relaxed `OR` scans whenever a query embedding is provided) and fused using Reciprocal Rank Fusion:
   $$RRF\_Score = \frac{w_v}{k + rank_v} + \frac{w_t}{k + rank_t}$$
   This avoids arbitrary score normalization issues between cosine similarities and BM25/FTS weights.
-- **Iterative Graph Traversal**: Employs `hnsw.iterative_scan = 'relaxed_order'` and dynamic `p_ef_search` to prevent candidate starvation when applying strict metadata or tenant filters.
-- **Weighted Lexical Search**: Uses PostgreSQL native `setweight()` indexing where document titles receive Weight `A` ($1.0$), section headings receive Weight `B` ($0.4$), and chunk text receives Weight `D` ($0.1$).
-- **Multi-Tenant Security**: Enforces database-level isolation via Supabase Auth (`auth.uid()`) using non-recursive Row-Level Security (RLS) policies on documents and chunks.
+- **Iterative Graph Traversal**: Employs `hnsw.iterative_scan = 'relaxed_order'` (safely guarded for pgvector < 0.8) and dynamic `p_ef_search` to prevent candidate starvation under metadata or tenant filters.
+- **Weighted Lexical Search**: Uses PostgreSQL native `setweight()` indexing where document titles receive Weight `A` ($1.0$), section headings receive Weight `B` ($0.4$), and chunk text receives Weight `D` ($0.1$), with automatic bilingual Cyrillic (`russian`) stemming.
 
 ---
 

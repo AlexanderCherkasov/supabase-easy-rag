@@ -287,7 +287,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.match_chunks_by_embedding_by_token(
+                FROM knowledgebase.search_vector(
                     p_kb_token := '{token_val}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
@@ -299,7 +299,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.search_chunks_full_text_by_token(
+                FROM knowledgebase.search_fts(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_match_count := 10,
@@ -311,7 +311,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                 facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
-                FROM knowledgebase.search_chunks_hybrid_by_token(
+                FROM knowledgebase.search_hybrid(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_query_embedding := '{q_vec_lit}'::vector,
@@ -415,7 +415,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
     BEGIN;
     SET LOCAL ROLE authenticated;
     SET LOCAL "request.jwt.claim.sub" = '{user_alice}';
-    SELECT count(*) FROM knowledgebase.search_chunks_hybrid_rls(
+    SELECT count(*) FROM knowledgebase.search_hybrid(
         p_query := 'secret',
         p_query_embedding := array_fill(0.1, ARRAY[1536])::vector
     ) WHERE chunk_text LIKE '%Bob%';
@@ -472,7 +472,7 @@ Comprehensive empirical evaluation conducted against a **real local PostgreSQL 1
 
 **Generated**: `{full_metrics['timestamp']}`  
 **Environment**: PostgreSQL 16 + pgvector (`HNSW` cosine index + `GIN` weighted search_vector)  
-**Execution Context**: Live PostgreSQL RPCs (`match_chunks_by_embedding`, `search_chunks_full_text`, `search_chunks_hybrid`)
+**Execution Context**: Live PostgreSQL RPCs (`search_vector`, `search_fts`, `search_hybrid`)
 
 ---
 

@@ -23,15 +23,12 @@ This guide gets you up and running with **Supabase Easy RAG** in under 5 minutes
 supabase db push
 ```
 
-### Option B: Via SQL Editor or CLI export
+### Option B: Export into your own Supabase project
 
-1. Generate migration files:
-   ```bash
-   easy-rag init-sql --output ./migrations --dimensions 1536
-   ```
-2. Open your Supabase Dashboard -> SQL Editor.
-3. Run `migrations/01_schema.sql` (creates schema `knowledgebase`, tables, non-recursive RLS policies for `auth.uid()`, and indexes).
-4. Run `migrations/02_functions.sql` (creates token + RLS-aware hybrid search RPCs).
+```bash
+easy-rag init-sql --output ./supabase/migrations
+supabase db push
+```
 
 ---
 
@@ -66,7 +63,7 @@ Run the sync CLI command:
 # Option A: Private docs for a specific user (RLS)
 easy-rag sync ./content --owner-id a0eebc99-1234-...
 
-# Option B: Public docs (readable by all authenticated users)
+# Option B: Global KB docs (owner_id=NULL; requires app_metadata.is_kb_admin=true)
 easy-rag sync ./content --public
 
 # Option C: Default (uses DB default auth.uid() or metadata Owner ID)
@@ -85,7 +82,7 @@ In markdown you can also set owner via metadata block:
 
 ## Step 4: Querying from Python
 
-### RLS mode (recommended for end-users)
+### End-user RLS mode (Supabase Auth user)
 
 ```python
 from supabase_easy_rag import EasyRagClient
@@ -93,16 +90,31 @@ from supabase_easy_rag import EasyRagClient
 # Pass the end-user JWT (from supabase.auth.getSession())
 client = EasyRagClient(user_jwt="eyJhbGci...")
 
-# Hybrid Search — automatically filtered via RLS (auth.uid())
+# Hybrid Search — evaluated via can_read_document_row() for auth.uid()
 results = client.search_hybrid(
-    query="installation steps",
+    "installation steps",
     match_count=3,
-    expand_context="section"
+    expand_context="section",
 )
 
 for res in results:
     print(f"Doc: {res.document_title} > {res.section_title} | Score: {res.final_score}")
     print(res.effective_text[:200] + "...")
+```
+
+### Headless agent mode (scoped `kb_live_` token, zero `service_role`)
+
+```python
+from supabase_easy_rag import EasyRagClient
+
+# Only SUPABASE_PUBLISHABLE_KEY + a scoped read-only kb_live_ token
+agent = EasyRagClient(kb_token="kb_live_...")
+
+results = agent.search_hybrid(
+    "installation steps",
+    match_count=3,
+    expand_context="section",
+)
 ```
 
 ---

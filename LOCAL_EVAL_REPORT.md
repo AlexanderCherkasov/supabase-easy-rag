@@ -4,7 +4,7 @@ Comprehensive empirical evaluation conducted against a **real local PostgreSQL 1
 
 **Generated**: `2026-08-24 13:13:02`  
 **Environment**: PostgreSQL 16 + pgvector (`HNSW` cosine index + `GIN` weighted search_vector)  
-**Execution Context**: Live PostgreSQL RPCs (`match_chunks_by_embedding`, `search_chunks_full_text`, `search_chunks_hybrid`)
+**Execution Context**: Live PostgreSQL RPCs (`search_vector`, `search_fts`, `search_hybrid`)
 
 ---
 

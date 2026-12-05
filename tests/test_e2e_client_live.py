@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from supabase_easy_rag.config import EasyRagConfig
-from supabase_easy_rag.core.client import AsyncEasyRagClient, EasyRagClient
+from supabase_easy_rag.client import AsyncEasyRagClient, EasyRagClient
 from supabase_easy_rag.providers.base import BaseEmbeddingProvider
 
 

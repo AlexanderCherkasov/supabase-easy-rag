@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from supabase_easy_rag.config import EasyRagConfig
-from supabase_easy_rag.core.client import EasyRagClient
+from supabase_easy_rag.client import EasyRagClient
 from supabase_easy_rag.providers.base import BaseEmbeddingProvider
 
 app = typer.Typer(
@@ -60,29 +60,22 @@ def _make_client(
 @app.command("init-sql")
 def init_sql(
     output_dir: Path | None = typer.Option(
-        None, "--output", "-o", help="Directory to save SQL migration scripts to"
-    ),
-    dimensions: int = typer.Option(
-        1536, "--dimensions", "-d", help="pgvector embedding dimensionality (e.g. 384, 768, 1536, 3072)"
+        None, "--output", "-o", help="Directory to export Supabase migrations to (e.g. supabase/migrations)"
     ),
 ):
-    sql_dir = Path(__file__).resolve().parent / "sql"
-    if not sql_dir.exists():
-        sql_dir = Path(__file__).resolve().parent.parent / "sql"
-    schema_sql = (sql_dir / "01_schema.sql").read_text(encoding="utf-8")
+    """Print or export the Supabase migration SQL files ready for `supabase db push`."""
+    from supabase_easy_rag.sql_files import sql_paths
 
-    if dimensions != 1536:
-        schema_sql = schema_sql.replace("VECTOR(1536)", f"VECTOR({dimensions})")
-    functions_sql = (sql_dir / "02_functions.sql").read_text(encoding="utf-8")
-    combined_sql = f"{schema_sql}\n\n{functions_sql}"
+    paths = sql_paths()
+    contents = [(p.name, p.read_text(encoding="utf-8")) for p in paths]
 
     if output_dir:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "01_schema.sql").write_text(schema_sql, encoding="utf-8")
-        (output_dir / "02_functions.sql").write_text(functions_sql, encoding="utf-8")
-        rprint(f"[bold green]✓ SQL migrations saved to {output_dir} (dimensions={dimensions})[/bold green]")
+        for name, text in contents:
+            (output_dir / name).write_text(text, encoding="utf-8")
+        rprint(f"[bold green]✓ Supabase migrations saved to {output_dir} (run `supabase db push`)[/bold green]")
     else:
-        rprint(combined_sql)
+        print("\n\n".join(text for _, text in contents))
 
 
 @app.command("sync")
@@ -215,7 +208,7 @@ def create_token(
         if expires_in_days <= 0:
             raise typer.BadParameter("--expires-days must be greater than zero")
         expires_at = (datetime.now(timezone.utc) + timedelta(days=expires_in_days)).isoformat()
-    raw_token, row = client.tokens.create_token(
+    raw_token, row = client.create_token(
         name=name,
         expires_at=expires_at,
         tenant_id=tenant_id,
@@ -238,7 +231,7 @@ def revoke_token(
 ):
     """Revoke a static API token via KB-admin RPC (zero service_role)."""
     client = _make_client(user_jwt=user_jwt)
-    revoked = client.tokens.revoke_token(target)
+    revoked = client.revoke_token(target)
     if revoked:
         rprint(f"[bold green]✓ Token '{target}' revoked.[/bold green]")
     else:
@@ -254,7 +247,7 @@ def list_tokens(
 ):
     """List scoped static API tokens via KB-admin RPC (zero service_role)."""
     client = _make_client(user_jwt=user_jwt)
-    tokens = client.tokens.list_tokens(tenant_id=tenant_id)
+    tokens = client.list_tokens(tenant_id=tenant_id)
 
     table = Table(title="Scoped RAG Access Tokens")
     table.add_column("ID", style="cyan")
@@ -289,7 +282,7 @@ def list_indexes(
 ):
     """List active partial HNSW vector indexes (read-only under authenticated RLS)."""
     client = _make_client(user_jwt=user_jwt)
-    indexes = client.indexes.list_vector_indexes(tenant_id=tenant_id)
+    indexes = client.list_vector_indexes(tenant_id=tenant_id)
 
     table = Table(title="PostgreSQL Vector Indexes (knowledgebase.chunks)")
     table.add_column("Index Name", style="cyan")

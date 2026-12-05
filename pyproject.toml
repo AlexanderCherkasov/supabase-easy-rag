@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "supabase-easy-rag"
-version = "0.5.0"
+version = "0.5.1"
 description = "Production-ready, lightweight Hybrid RAG (Dynamic Vector + Full-Text Search + Facets) engine for Supabase."
 
 readme = "README.md"
@@ -26,7 +26,7 @@ classifiers = [
 keywords = ["supabase", "rag", "vector", "pgvector", "hybrid-search", "embeddings", "postgrest", "mlx"]
 requires-python = ">=3.10"
 dependencies = [
-    "postgrest>=0.10.0,<1.0.0",
+    "postgrest>=0.10.0,<3",
     "openai>=1.0.0",
     "pydantic>=2.0.0",
     "python-dotenv>=1.0.0",

@@ -55,6 +55,8 @@ supabase/.branches/
 eval/output/*
 !eval/output/BENCHMARK_REPORT.md
 !eval/output/benchmark_report.json
+!eval/output/STRICT_BENCHMARK_REPORT.md
+!eval/output/strict_benchmark_report.json
 !eval/output/.gitkeep
 eval/report*.json
 eval/*.log
@@ -62,6 +64,8 @@ eval/*.log
 # Local model weights
 models/
 
-# Local downloaded evaluation corpora
+# Local downloaded evaluation corpora and embedding caches
 eval/corpora/tydiqa_full_corpus/
+eval/corpora/xquad_full_corpus/
+eval/cache/
 

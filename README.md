@@ -71,30 +71,35 @@ for item in results:
 
 ## 📊 Evaluation & Latency Benchmarks
 
-Empirical evaluation against the **Google Research TyDi QA** multilingual gold-standard benchmark (5,077 natural queries, 4,488 authentic Wikipedia articles across 11 typologically diverse languages) and direct execution on PostgreSQL 16 + pgvector:
+Strict full-dataset empirical evaluation on live **PostgreSQL 16 + pgvector** (`halfvec(1024)` partial HNSW + weighted GIN FTS, `ROLE anon` + scoped `kb_live_` token, embeddings: `Qwen3-Embedding-0.6B-8bit` 1024d). Full per-language breakdowns live in [eval/output/STRICT_BENCHMARK_REPORT.md](eval/output/STRICT_BENCHMARK_REPORT.md).
 
-### 1. Retrieval Accuracy & Quality (TyDi QA Global Benchmark)
+### 1. TyDi QA Gold Passage (Full: 4,488 docs / 9,610 chunks / 5,077 queries, 9 languages)
 
-| Benchmark Metric | Score | Description |
-| :--- | :---: | :--- |
-| **Document Hit Rate @ 1 (Top-1)** | **88.46%** | Ground-truth document ranked #1 (Strict Document Match) |
-| **Document Hit Rate @ 3 (Top-3)** | **91.61%** | Ground-truth document in Top-3 chunks |
-| **Document Hit Rate @ 5 (Top-5)** | **92.34%** | Ground-truth document in Top-5 chunks |
-| **Document Hit Rate @ 10 (Top-10)** | **92.75%** | Ground-truth document in Top-10 chunks |
-| **Document MRR (Mean Reciprocal Rank)** | **0.9012** | Average reciprocal rank on document retrieval |
-| **Answer Span Recall @ 5** | **91.90%** | Exact fact-answer span contained in Top-5 chunks |
+- **Index Size:** HNSW = **25.05 MB**, GIN = **4.99 MB**, Total indexes = **32.01 MB**
+
+| Mode | Hit@1 | Hit@5 | Hit@10 | Recall@10 | Recall@20 | MRR@10 | nDCG@20 | Answer containment@5 | p50 / p95 ms |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **vector** | 88.26% | 97.79% | 98.46% | 98.46% | 98.96% | 0.9268 | 0.9427 | 95.71% | 1.46 / 2.93 |
+| **fts** | 67.93% | 83.75% | 86.70% | 86.70% | 88.89% | 0.7492 | 0.7838 | 79.65% | 0.73 / 2.23 |
+| **hybrid** | **88.69%** | **98.01%** | **98.52%** | **98.52%** | **99.00%** | **0.9298** | **0.9451** | **95.96%** | **1.89 / 2.96** |
+
+### 2. MLAIRE-XQuAD (Full: 2,880 parallel passages / 8,053 chunks / 14,280 queries, 12 languages)
+
+- **Index Size:** HNSW = **21.00 MB**, GIN = **4.41 MB**, Total indexes = **27.05 MB**
+
+| Mode | Hit@1 | Hit@5 | Hit@10 | Recall@10 | Recall@20 | MRR@10 | nDCG@20 | Same-lang Hit@5 | Cross-lang Rec@20 | LPR@1 | p50 / p95 ms |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **vector** | 80.78% | 92.36% | 94.50% | 48.90% | 66.12% | 0.8575 | 0.6656 | 81.25% | 63.74% | 63.75% | 1.08 / 1.65 |
+| **fts** | 53.77% | 74.12% | 78.33% | 11.59% | 14.87% | 0.6239 | 0.1987 | 72.21% | 8.88% | 78.33% | 0.74 / 1.65 |
+| **hybrid** | **82.01%** | **92.76%** | **94.75%** | **48.88%** | **66.16%** | **0.8664** | **0.6667** | **83.53%** | **63.73%** | **72.34%** | **1.32 / 2.00** |
 
 ---
 
-### 2. Execution Latency & Ingestion Throughput
+### 3. Additional Operational Benchmarks
 
 | Component | Metric | Value | Details |
 | :--- | :--- | :---: | :--- |
-| **Token Hybrid Search** (`anon + kb_live_`) | p50 / p95 | **3.0–3.5 ms** / 8.1 ms | 3,000 × 1536d chunks, 400 scopes, HNSW + GIN |
-| **Token Vector Search** (`anon + kb_live_`) | p50 / p95 | **0.89–0.94 ms** / 1.8 ms | Partial HNSW cosine index scan |
-| **Token FTS Search** (`anon + kb_live_`) | p50 / p95 | **1.32–1.52 ms** / 1.5 ms | Weighted GIN `tsvector` scan |
 | **Context Expansion** (`expand_context`) | p50 / p95 | **0.25 ms** / 0.28 ms | 5 documents / 25 chunks |
-| **User RLS Hybrid Search** (1 patient scope + global) | p50 / p95 | **9.57 ms** / 12.7 ms | Pre-filtered `readable_document_ids()` |
 | **Ingestion & Verification** | Throughput | **651.5 docs/sec** | 4,488 documents verified via SHA-256 in **6.89s** (16 workers) |
 
 
@@ -274,12 +279,12 @@ only narrow; `system` is excluded unless listed in `p_allowed_categories`.
 ## ⚙️ Architecture & Implementation Details
 
 - **Single Canonical Migration Source (`supabase/migrations/`)**: Deployed directly with `supabase db push` (or exported via `easy-rag init-sql --output ./supabase/migrations`). Both migration files (`20261205000001_knowledgebase_schema.sql` and `20261205000002_knowledgebase_functions.sql`) are idempotent and contain zero legacy compatibility shims.
-- **Unified Principal & Pre-Filtered ACL**: Every read decision is defined in `knowledgebase.can_read_document_row()`. Search RPCs push caller narrowing filters (`p_tenant_id`, `p_scope_id`, `p_include_global`, `p_allowed_categories`, `p_facet_keys`, `p_document_ids`) into `knowledgebase.readable_document_ids()` so token and scoped user queries never scan unrelated tenants or scopes. Token GUC state (`knowledgebase.token_hash`) is cleared before every RPC returns or errors.
+- **Unified Principal & Index-First ACL Filtering**: Every read decision is defined in `knowledgebase.can_read_document_row()`. Search RPCs apply caller narrowing and principal ACL predicates via a correlated `EXISTS (... OFFSET 0)` against `documents_pkey` so PostgreSQL scans the partial `halfvec` HNSW and GIN indexes first and validates only top-K candidate chunks (preventing `Hash Semi Join` + `Seq Scan` planner regressions on large corpora). `get_facets()` and `expand_context()` use `knowledgebase.readable_document_ids()`. Token GUC state (`knowledgebase.token_hash`) is cleared before every RPC returns or errors.
 - **Zero `service_role` Surface**: All `service_role` privileges are revoked from the `knowledgebase` schema, tables, sequences, and functions; the Python SDK (`supabase_easy_rag/client.py`) rejects `sb_secret_*` and `service_role` JWTs at construction time.
 - **Facet Isolation**: `get_facets()` joins against `readable_document_ids()` with `HAVING COUNT(*) > 0` so tenants and scoped tokens never see zero-count facet names from other tenants.
 - **Dynamic Vector Dimensions (`halfvec` HNSW)**: `knowledgebase.chunks.embedding` is stored as unconstrained `VECTOR`, while partial HNSW indexes (`idx_kb_chunks_hnsw_g_<dim>` for global KB and `idx_kb_chunks_hnsw_t_<tenant>_<dim>` per tenant) use `halfvec` (`halfvec_cosine_ops`), halving index RAM with negligible recall impact. Search dispatches explicitly on `c.tenant_id` so Postgres hits the matching partial HNSW indexes directly (no duplicate global `all_*` index).
 - **Zero Per-SELECT Write Contention**: Token validation reads `access_tokens`, throttles `last_used_at` updates to at most once every 5 minutes, and records audit rows only for token lifecycle events (`created`, `revoked`).
-- **Two-Stage Hybrid Fusion**: Independent candidate pools are retrieved via indexed scans (`HNSW` for vector distance, `GIN` for strict full-text match — skipping expensive relaxed `OR` scans whenever a query embedding is provided) and fused using Reciprocal Rank Fusion:
+- **Two-Stage Hybrid Fusion + In-Pool Lexical Rescoring**: Retrieves top-K candidates via indexed scans (`halfvec` HNSW for vector distance + strict-`AND` `GIN` for exact lexical matches) and applies zero-I/O in-pool relaxed-`OR` lexical rescoring (`ts_rank_cd` scaled by match strength) over the already-materialized HNSW candidates — avoiding corpus-wide `OR` GIN CPU spikes while giving natural-language queries a lexical boost before Reciprocal Rank Fusion:
   $$RRF\_Score = \frac{w_v}{k + rank_v} + \frac{w_t}{k + rank_t}$$
   This avoids arbitrary score normalization issues between cosine similarities and BM25/FTS weights.
 - **Iterative Graph Traversal**: Employs `hnsw.iterative_scan = 'relaxed_order'` (safely guarded for pgvector < 0.8) and dynamic `p_ef_search` to prevent candidate starvation under metadata or tenant filters.

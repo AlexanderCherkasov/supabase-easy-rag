@@ -400,7 +400,7 @@ BEGIN
         SELECT DISTINCT tok, length(btrim(tok, '''')) AS tok_len
         FROM unnest(string_to_array(COALESCE(v_plain::text, ''), ' & ')) AS tok
         WHERE length(btrim(tok, '''')) >= 4
-          AND btrim(tok, '''') !~ '^[0-9]+$'
+          AND btrim(tok, '''') !~ '^[0-9]{1,2}$'
         ORDER BY tok_len DESC, tok ASC
         LIMIT 5
     ) t;
@@ -412,7 +412,7 @@ BEGIN
             SELECT DISTINCT tok, length(btrim(tok, '''')) AS tok_len
             FROM unnest(string_to_array(COALESCE(v_plain::text, ''), ' & ')) AS tok
             WHERE length(btrim(tok, '''')) >= 3
-              AND btrim(tok, '''') !~ '^[0-9]+$'
+              AND btrim(tok, '''') !~ '^[0-9]{1,2}$'
             ORDER BY tok_len DESC, tok ASC
             LIMIT 5
         ) t;
@@ -436,7 +436,7 @@ BEGIN
             SELECT DISTINCT tok, length(btrim(tok, '''')) AS tok_len
             FROM unnest(string_to_array(COALESCE(v_ru_plain::text, ''), ' & ')) AS tok
             WHERE length(btrim(tok, '''')) >= 4
-              AND btrim(tok, '''') !~ '^[0-9]+$'
+              AND btrim(tok, '''') !~ '^[0-9]{1,2}$'
             ORDER BY tok_len DESC, tok ASC
             LIMIT 5
         ) t;
@@ -520,7 +520,10 @@ DECLARE
     v_query_dim INT;
     v_vec_cte TEXT;
     v_fts_ctes TEXT;
+    v_doc_filter TEXT;
+    v_acl_filter TEXT := '';
     v_tok knowledgebase.access_tokens%ROWTYPE;
+    v_uid UUID;
     v_eff_tenant_id UUID := p_tenant_id;
     v_eff_include_global BOOLEAN := COALESCE(p_include_global, TRUE);
     v_eff_all_tenants BOOLEAN := (p_tenant_id IS NULL);
@@ -533,17 +536,88 @@ BEGIN
 
     IF p_kb_token IS NOT NULL THEN
         SELECT * INTO v_tok FROM knowledgebase.active_token();
-        IF FOUND THEN
-            v_eff_include_global := v_eff_include_global AND v_tok.include_global;
-            IF v_tok.tenant_id IS NOT NULL THEN
-                v_eff_tenant_id := v_tok.tenant_id;
-                v_eff_all_tenants := FALSE;
-            ELSIF NOT v_tok.all_tenants THEN
-                v_eff_tenant_id := NULL;
-                v_eff_all_tenants := FALSE;
-            END IF;
+        IF NOT FOUND THEN
+            PERFORM set_config('knowledgebase.token_hash', '', true);
+            RETURN;
         END IF;
+
+        v_eff_include_global := v_eff_include_global AND v_tok.include_global;
+        IF v_tok.tenant_id IS NOT NULL THEN
+            v_eff_tenant_id := v_tok.tenant_id;
+            v_eff_all_tenants := FALSE;
+        ELSIF NOT v_tok.all_tenants THEN
+            v_eff_tenant_id := NULL;
+            v_eff_all_tenants := FALSE;
+        END IF;
+
+        IF v_tok.allowed_categories IS NOT NULL THEN
+            v_acl_filter := v_acl_filter || format(
+                ' AND d.top_level_category IS NOT NULL AND d.top_level_category = ANY(%L::text[])',
+                v_tok.allowed_categories
+            );
+        ELSE
+            v_acl_filter := v_acl_filter || ' AND d.top_level_category IS DISTINCT FROM ''system''';
+        END IF;
+        IF v_tok.scope_id IS NOT NULL THEN
+            v_acl_filter := v_acl_filter || format(' AND d.scope_id = %L::uuid', v_tok.scope_id);
+        END IF;
+        v_acl_filter := v_acl_filter || format(
+            ' AND ((d.tenant_id IS NULL AND %L::boolean AND d.owner_id IS NULL) OR (d.tenant_id IS NOT NULL AND (%L::boolean OR d.tenant_id = %L::uuid)))',
+            v_tok.include_global,
+            v_tok.all_tenants,
+            v_tok.tenant_id
+        );
+    ELSIF NOT knowledgebase.is_kb_admin() THEN
+        v_uid := auth.uid();
+        IF v_uid IS NULL THEN
+            PERFORM set_config('knowledgebase.token_hash', '', true);
+            RETURN;
+        END IF;
+        v_acl_filter := format(
+            ' AND NOT (d.tenant_id IS NULL AND d.owner_id IS NOT NULL AND d.owner_id <> %1$L::uuid)'
+            || ' AND ((d.top_level_category IS DISTINCT FROM ''system'' AND d.owner_id = %1$L::uuid)'
+            || ' OR knowledgebase.can_read_document_row(d.tenant_id, d.scope_id, d.owner_id, d.top_level_category))',
+            v_uid
+        );
     END IF;
+
+    -- On global-only KBs (no tenant chunks), let p_tenant_id IS NULL callers hit the global partial HNSW index.
+    IF v_eff_all_tenants
+       AND NOT EXISTS (SELECT 1 FROM knowledgebase.chunks WHERE tenant_id IS NOT NULL LIMIT 1) THEN
+        v_eff_all_tenants := FALSE;
+    END IF;
+
+    -- Correlated EXISTS with OFFSET 0 prevents Postgres from unnesting the ACL filter into a Hash Semi Join
+    -- that would defeat the partial HNSW index scan and fall back to a Seq Scan + Sort on chunks.
+    -- Instead, Postgres scans the HNSW / GIN index first and validates only candidate chunks via documents_pkey.
+    v_doc_filter := format($df$
+        EXISTS (
+            SELECT 1
+            FROM knowledgebase.documents d
+            WHERE d.id = c.document_id
+              AND (
+                  ($14 AND d.tenant_id IS NULL
+                   AND (d.scope_id IS NULL OR $13 IS NULL OR d.scope_id = $13))
+                  OR (d.tenant_id IS NOT NULL
+                      AND ($12 IS NULL OR d.tenant_id = $12)
+                      AND ($13 IS NULL OR d.scope_id = $13))
+              )
+              AND (
+                  ($11 IS NOT NULL AND d.top_level_category = ANY($11))
+                  OR ($11 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
+              )
+              AND (
+                  $15 IS NULL
+                  OR EXISTS (
+                      SELECT 1
+                      FROM knowledgebase.document_facets df
+                      JOIN knowledgebase.facets f ON f.id = df.facet_id
+                      WHERE df.document_id = d.id AND f.facet_key = ANY($15)
+                  )
+              )%s
+            OFFSET 0
+        )
+    $df$, v_acl_filter);
 
     v_candidate_count := LEAST(COALESCE(p_candidate_count, GREATEST(v_limit * 10, 50)), 500);
     IF p_query_embedding IS NOT NULL THEN
@@ -560,10 +634,6 @@ BEGIN
     IF p_query IS NOT NULL AND btrim(p_query) <> '' THEN
         SELECT q.strict_query, q.relaxed_query INTO v_tsquery_strict, v_tsquery_or
         FROM knowledgebase.build_fts_queries(p_query, p_fts_config) q;
-        -- Skip expensive relaxed OR FTS scans when vector search already provides semantic recall.
-        IF v_query_dim IS NOT NULL THEN
-            v_tsquery_or := NULL;
-        END IF;
     END IF;
 
     IF v_query_dim IS NOT NULL THEN
@@ -573,52 +643,56 @@ BEGIN
                 SELECT
                     c.id AS chunk_id,
                     (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
-                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank
+                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank,
+                    c.search_vector
                 FROM knowledgebase.chunks c
                 WHERE c.embedding IS NOT NULL
                   AND c.tenant_id IS NULL
                   AND vector_dims(c.embedding) = %1$s
-                  AND c.document_id IN (SELECT id FROM docs)
+                  AND %2$s
                   AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
                   AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
                 ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
                 LIMIT $4
-            $v$, v_query_dim);
+            $v$, v_query_dim, v_doc_filter);
         ELSIF v_eff_tenant_id IS NOT NULL AND NOT v_eff_include_global THEN
             -- Single-tenant only: hits partial HNSW idx_kb_chunks_hnsw_t_<tenant>_<dim>
             v_vec_cte := format($v$
                 SELECT
                     c.id AS chunk_id,
                     (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
-                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank
+                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank,
+                    c.search_vector
                 FROM knowledgebase.chunks c
                 WHERE c.embedding IS NOT NULL
                   AND c.tenant_id = %2$L::uuid
                   AND vector_dims(c.embedding) = %1$s
-                  AND c.document_id IN (SELECT id FROM docs)
+                  AND %3$s
                   AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
                   AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
                 ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
                 LIMIT $4
-            $v$, v_query_dim, v_eff_tenant_id);
+            $v$, v_query_dim, v_eff_tenant_id, v_doc_filter);
         ELSIF v_eff_tenant_id IS NOT NULL AND v_eff_include_global THEN
             -- Single-tenant + global: merges top-K from idx_kb_chunks_hnsw_g_<dim> and idx_kb_chunks_hnsw_t_<tenant>_<dim>
             v_vec_cte := format($v$
                 SELECT
                     combined.chunk_id,
                     combined.vector_similarity,
-                    ROW_NUMBER() OVER (ORDER BY combined.dist) AS vector_rank
+                    ROW_NUMBER() OVER (ORDER BY combined.dist) AS vector_rank,
+                    combined.search_vector
                 FROM (
                     (
                         SELECT
                             c.id AS chunk_id,
                             ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS dist,
-                            (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity
+                            (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
+                            c.search_vector
                         FROM knowledgebase.chunks c
                         WHERE c.embedding IS NOT NULL
                           AND c.tenant_id IS NULL
                           AND vector_dims(c.embedding) = %1$s
-                          AND c.document_id IN (SELECT id FROM docs)
+                          AND %3$s
                           AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
                           AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
                         ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
@@ -629,12 +703,13 @@ BEGIN
                         SELECT
                             c.id AS chunk_id,
                             ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS dist,
-                            (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity
+                            (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
+                            c.search_vector
                         FROM knowledgebase.chunks c
                         WHERE c.embedding IS NOT NULL
                           AND c.tenant_id = %2$L::uuid
                           AND vector_dims(c.embedding) = %1$s
-                          AND c.document_id IN (SELECT id FROM docs)
+                          AND %3$s
                           AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
                           AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
                         ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
@@ -643,53 +718,73 @@ BEGIN
                 ) combined
                 ORDER BY combined.dist
                 LIMIT $4
-            $v$, v_query_dim, v_eff_tenant_id);
+            $v$, v_query_dim, v_eff_tenant_id, v_doc_filter);
         ELSIF NOT v_eff_include_global AND NOT v_eff_all_tenants THEN
-            v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank WHERE FALSE';
+            v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank, NULL::TSVECTOR AS search_vector WHERE FALSE';
         ELSE
             -- Multi-tenant without a specific p_tenant_id filter
             v_vec_cte := format($v$
                 SELECT
                     c.id AS chunk_id,
                     (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
-                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank
+                    ROW_NUMBER() OVER (ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) AS vector_rank,
+                    c.search_vector
                 FROM knowledgebase.chunks c
                 WHERE c.embedding IS NOT NULL
                   AND vector_dims(c.embedding) = %1$s
-                  AND c.document_id IN (SELECT id FROM docs)
+                  AND %2$s
                   AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
                   AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
                 ORDER BY (c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))
                 LIMIT $4
-            $v$, v_query_dim);
+            $v$, v_query_dim, v_doc_filter);
         END IF;
     ELSE
-        v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank WHERE FALSE';
+        v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank, NULL::TSVECTOR AS search_vector WHERE FALSE';
     END IF;
 
-    IF v_tsquery_strict IS NOT NULL AND v_tsquery_or IS NULL THEN
-        v_fts_ctes := $f$
-        fts_candidates AS (
-            SELECT
-                c.id AS chunk_id,
-                (2.0 * ts_rank_cd(c.search_vector, $5, 32))::REAL AS fts_score,
-                TRUE AS is_strict,
-                ROW_NUMBER() OVER (ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC) AS text_rank
-            FROM knowledgebase.chunks c
-            WHERE c.search_vector @@ $5
-              AND c.document_id IN (SELECT id FROM docs)
-            ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC
-            LIMIT $4
-        )
-        $f$;
-    ELSIF v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL THEN
-        v_fts_ctes := $f$
+    IF v_query_dim IS NOT NULL AND (v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL) THEN
+        -- Hybrid mode: global strict-AND GIN scan (catches exact rare tokens outside HNSW top-K)
+        -- PLUS zero-I/O in-pool relaxed-OR lexical rescoring over the materialized HNSW candidates.
+        v_fts_ctes := format($f$
         fts_strict AS MATERIALIZED (
             SELECT c.id AS chunk_id, (2.0 * ts_rank_cd(c.search_vector, $5, 32))::REAL AS fts_score, TRUE AS is_strict
             FROM knowledgebase.chunks c
             WHERE $5 IS NOT NULL
               AND c.search_vector @@ $5
-              AND c.document_id IN (SELECT id FROM docs)
+              AND %1$s
+            ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC
+            LIMIT $4
+        ),
+        fts_in_pool AS (
+            SELECT vc.chunk_id, ts_rank_cd(vc.search_vector, $6, 32)::REAL AS fts_score, FALSE AS is_strict
+            FROM vector_candidates vc
+            WHERE $6 IS NOT NULL
+              AND vc.search_vector @@ $6
+              AND NOT EXISTS (SELECT 1 FROM fts_strict fs WHERE fs.chunk_id = vc.chunk_id)
+        ),
+        fts_scored AS (
+            SELECT chunk_id, fts_score, is_strict FROM fts_strict
+            UNION ALL
+            SELECT chunk_id, fts_score, is_strict FROM fts_in_pool
+        ),
+        fts_candidates AS (
+            SELECT fs.chunk_id, fs.fts_score, fs.is_strict,
+                   ROW_NUMBER() OVER (ORDER BY fs.is_strict DESC, fs.fts_score DESC, fs.chunk_id ASC) AS text_rank
+            FROM fts_scored fs
+            ORDER BY fs.is_strict DESC, fs.fts_score DESC, fs.chunk_id ASC
+            LIMIT $4
+        )
+        $f$, v_doc_filter);
+    ELSIF v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL THEN
+        -- FTS-only mode: strict-AND GIN scan with corpus-wide relaxed-OR fallback when strict returns 0 rows.
+        v_fts_ctes := format($f$
+        fts_strict AS MATERIALIZED (
+            SELECT c.id AS chunk_id, (2.0 * ts_rank_cd(c.search_vector, $5, 32))::REAL AS fts_score, TRUE AS is_strict
+            FROM knowledgebase.chunks c
+            WHERE $5 IS NOT NULL
+              AND c.search_vector @@ $5
+              AND %1$s
             ORDER BY ts_rank_cd(c.search_vector, $5, 32) DESC, c.id ASC
             LIMIT $4
         ),
@@ -701,7 +796,7 @@ BEGIN
             WHERE NOT EXISTS (SELECT 1 FROM fts_strict)
               AND $6 IS NOT NULL
               AND c.search_vector @@ $6
-              AND c.document_id IN (SELECT id FROM docs)
+              AND %1$s
         ),
         fts_candidates AS (
             SELECT fs.chunk_id, fs.fts_score, fs.is_strict,
@@ -710,7 +805,7 @@ BEGIN
             ORDER BY fs.fts_score DESC, fs.chunk_id ASC
             LIMIT $4
         )
-        $f$;
+        $f$, v_doc_filter);
     ELSE
         v_fts_ctes := $f$
         fts_candidates AS (
@@ -721,21 +816,7 @@ BEGIN
 
     BEGIN
         RETURN QUERY EXECUTE format($q$
-            WITH docs AS MATERIALIZED (
-                SELECT d.id, d.title
-                FROM knowledgebase.documents d
-                WHERE d.id IN (
-                    SELECT knowledgebase.readable_document_ids(
-                        p_tenant_id => $12,
-                        p_scope_id => $13,
-                        p_include_global => $14,
-                        p_allowed_categories => $11,
-                        p_facet_keys => $15,
-                        p_exclude_system => ($11 IS NULL)
-                    )
-                )
-            ),
-            vector_candidates AS (
+            WITH vector_candidates AS MATERIALIZED (
                 %s
             ),
             %s,
@@ -751,7 +832,7 @@ BEGIN
                         +
                         (CASE
                             WHEN fc.text_rank IS NOT NULL AND fc.is_strict THEN ($8 / ($9 + fc.text_rank))
-                            WHEN fc.text_rank IS NOT NULL THEN (($8 * 0.15) / ($9 + fc.text_rank))
+                            WHEN fc.text_rank IS NOT NULL THEN (($8 * 0.10 * LEAST(GREATEST(fc.fts_score::DOUBLE PRECISION, 0.0), 1.0)) / ($9 + fc.text_rank))
                             ELSE 0.0
                         END)
                     )::DOUBLE PRECISION AS rrf_score
@@ -762,14 +843,14 @@ BEGIN
                 SELECT * FROM fused ORDER BY rrf_score DESC LIMIT $10
             )
             SELECT
-                c.id, docs.id, c.section_id, docs.title, ds.heading, c.content,
+                c.id, d.id, c.section_id, d.title, ds.heading, c.content,
                 c.metadata ->> 'facet_path', c.metadata,
                 tc.vector_similarity, tc.text_score, tc.rrf_score, tc.vector_rank, tc.text_rank
             FROM top_candidates tc
             JOIN knowledgebase.chunks c ON c.id = tc.chunk_id
-            JOIN docs ON docs.id = c.document_id
+            JOIN knowledgebase.documents d ON d.id = c.document_id
             LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
-            ORDER BY tc.rrf_score DESC, docs.title ASC
+            ORDER BY tc.rrf_score DESC, d.title ASC
         $q$, v_vec_cte, v_fts_ctes)
         USING p_query_embedding, p_model_name, p_min_vector_similarity, v_candidate_count,
               v_tsquery_strict, v_tsquery_or,

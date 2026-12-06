@@ -62,6 +62,7 @@ jobs:
         env:
           CI: "true"
           POSTGRES_URL: "postgresql://postgres:postgres@localhost:5432/postgres"
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/postgres"
           SUPABASE_URL: "http://localhost:54321"
           SUPABASE_PUBLISHABLE_KEY: "sb_publishable_dummy"
           OPENAI_API_KEY: "sk-dummy-key"

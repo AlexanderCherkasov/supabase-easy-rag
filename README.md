@@ -1,5 +1,6 @@
 # Supabase Easy RAG
 
+[![PyPI](https://img.shields.io/pypi/v/supabase-easy-rag.svg)](https://pypi.org/project/supabase-easy-rag/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://python.org)
 [![PostgreSQL 16+](https://img.shields.io/badge/PostgreSQL-16%2B%20%2F%2017-336791.svg)](https://supabase.com)

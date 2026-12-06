@@ -1,7 +1,9 @@
 import unittest
 from unittest.mock import MagicMock
 
-import mlx.core as mx
+import pytest
+
+mx = pytest.importorskip("mlx.core")
 
 from supabase_easy_rag.providers.mlx_provider import MlxQwenEmbeddingProvider
 

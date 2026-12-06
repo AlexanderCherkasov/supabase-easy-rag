@@ -5,8 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "supabase-easy-rag"
 version = "0.9.1"
-description = "Production-ready, lightweight Hybrid RAG (Dynamic Vector + Full-Text Search + Facets) engine for Supabase."
-
+description = "Production-ready multilingual Hybrid RAG engine for PostgreSQL & Supabase (halfvec HNSW + FTS + RRF + RLS)."
 readme = "README.md"
 authors = [
     { name = "Alexander Cherkasov" }
@@ -16,14 +15,31 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Indexing",
+    "Typing :: Typed",
 ]
-keywords = ["supabase", "rag", "vector", "pgvector", "hybrid-search", "embeddings", "postgrest", "mlx"]
+keywords = [
+    "rag",
+    "supabase",
+    "pgvector",
+    "hybrid-search",
+    "multilingual",
+    "postgresql",
+    "vector-search",
+    "full-text-search",
+    "rrf",
+    "rls",
+    "embeddings",
+    "postgrest",
+    "python",
+]
 requires-python = ">=3.11"
 dependencies = [
     "postgrest>=0.10.0,<3",
@@ -34,6 +50,13 @@ dependencies = [
     "typer>=0.9.0",
     "rich>=13.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/AlexanderCherkasov/supabase-easy-rag"
+Repository = "https://github.com/AlexanderCherkasov/supabase-easy-rag"
+Documentation = "https://github.com/AlexanderCherkasov/supabase-easy-rag#readme"
+Issues = "https://github.com/AlexanderCherkasov/supabase-easy-rag/issues"
+Changelog = "https://github.com/AlexanderCherkasov/supabase-easy-rag/releases"
 
 [project.optional-dependencies]
 openai = ["openai>=1.0.0"]
@@ -60,4 +83,7 @@ packages = ["supabase_easy_rag"]
 [tool.hatch.build.targets.wheel.force-include]
 "supabase_easy_rag/py.typed" = "supabase_easy_rag/py.typed"
 "supabase/migrations" = "supabase_easy_rag/migrations"
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 

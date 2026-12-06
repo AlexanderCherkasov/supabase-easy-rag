@@ -58,6 +58,33 @@ MLX_MODEL = "mlx-community/Qwen3-Embedding-0.6B-8bit"
 QUERY_INSTRUCTION = "Given a web search query, retrieve relevant passages that answer the query"
 TOKEN_VAL = "kb_live_strict_bench_token"
 
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "qwen3_06b": {
+        "repo": "mlx-community/Qwen3-Embedding-0.6B-8bit",
+        "backend": "mlx_qwen",
+        "use_instruction": True,
+        "batch_size": 64,
+    },
+    "bge_m3": {
+        "repo": "mlx-community/bge-m3-mlx-8bit",
+        "backend": "mlx_embeddings",
+        "use_instruction": False,
+        "batch_size": 64,
+    },
+    "qwen3_4b": {
+        "repo": "mlx-community/Qwen3-Embedding-4B-4bit-DWQ",
+        "backend": "mlx_qwen",
+        "use_instruction": True,
+        "batch_size": 32,
+    },
+    "qwen3_8b": {
+        "repo": "mlx-community/Qwen3-Embedding-8B-4bit-DWQ",
+        "backend": "mlx_qwen",
+        "use_instruction": True,
+        "batch_size": 16,
+    },
+}
+
 TYDI_PG_FTS_MAP: dict[str, str] = {
     "english": "english",
     "russian": "russian",
@@ -163,12 +190,24 @@ def get_index_sizes(container: str, db: str) -> dict[str, Any]:
     return data
 
 
+def apply_mrl_dim(vecs: np.ndarray, target_dim: int | None) -> np.ndarray:
+    """Optionally apply Matryoshka (MRL) truncation + L2 renormalization."""
+    if target_dim is None or target_dim >= vecs.shape[1]:
+        return vecs
+    sliced = vecs[:, :target_dim].astype(np.float32)
+    norms = np.linalg.norm(sliced, axis=1, keepdims=True)
+    return (sliced / np.maximum(norms, 1e-12)).astype(np.float16)
+
+
 def embed_texts_cached(
     cache_name: str,
     texts: list[str],
-    provider_holder: list[MlxQwenEmbeddingProvider | None],
+    provider_holder: list[Any],
     *,
+    model_repo: str = MLX_MODEL,
+    backend: str = "mlx_qwen",
     batch_size: int = 64,
+    target_dim: int | None = None,
 ) -> np.ndarray:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = CACHE_DIR / f"{cache_name}.npz"
@@ -176,38 +215,69 @@ def embed_texts_cached(
         loaded = np.load(cache_file)
         vecs = loaded["vecs"]
         if vecs.shape[0] == len(texts):
-            print(f"[Cache] Loaded {cache_name}: shape={vecs.shape} ({vecs.dtype})")
-            return vecs
+            out = apply_mrl_dim(vecs, target_dim)
+            print(f"[Cache] Loaded {cache_name}: raw={vecs.shape} -> using={out.shape} ({out.dtype})")
+            return out
+
+    import mlx.core as mx
 
     if provider_holder[0] is None:
         t0 = time.perf_counter()
-        provider_holder[0] = MlxQwenEmbeddingProvider(
-            model_path_or_repo=MLX_MODEL,
-            quantize_int8=False,
-            use_bf16=True,
-            batch_size=batch_size,
-            max_length=512,
-            lazy_load=False,
-        )
-        print(f"[MLX] Loaded {MLX_MODEL} in {time.perf_counter() - t0:.1f}s")
+        if backend == "mlx_qwen":
+            provider_holder[0] = MlxQwenEmbeddingProvider(
+                model_path_or_repo=model_repo,
+                quantize_int8=False,
+                use_bf16=True,
+                batch_size=batch_size,
+                max_length=512,
+                lazy_load=False,
+            )
+        elif backend == "mlx_embeddings":
+            from mlx_embeddings import load as mlx_emb_load
+
+            provider_holder[0] = mlx_emb_load(model_repo)
+        else:
+            raise ValueError(f"Unsupported backend: {backend}")
+        print(f"[MLX:{backend}] Loaded {model_repo} in {time.perf_counter() - t0:.1f}s")
 
     provider = provider_holder[0]
     t0 = time.perf_counter()
     out_chunks: list[np.ndarray] = []
     report_step = max(len(texts) // 10, 500)
-    for start in range(0, len(texts), 512):
-        sub = texts[start : start + 512]
-        vecs = provider.embed_texts(sub)
-        out_chunks.append(np.asarray(vecs, dtype=np.float16))
-        done = start + len(sub)
-        if done == len(texts) or done % report_step < 512:
-            elapsed = time.perf_counter() - t0
-            print(f"  [MLX {cache_name}] {done:,}/{len(texts):,} ({done/max(elapsed, 1e-6):.1f}/s, {elapsed:.1f}s)")
+
+    if backend == "mlx_qwen":
+        step = 256 if batch_size <= 32 else 512
+        for start in range(0, len(texts), step):
+            sub = texts[start : start + step]
+            vecs = provider.embed_texts(sub)
+            out_chunks.append(np.asarray(vecs, dtype=np.float16))
+            mx.clear_cache()
+            done = start + len(sub)
+            if done == len(texts) or done % report_step < step:
+                elapsed = time.perf_counter() - t0
+                print(f"  [MLX {cache_name}] {done:,}/{len(texts):,} ({done/max(elapsed, 1e-6):.1f}/s, {elapsed:.1f}s)")
+    else:
+        from mlx_embeddings import generate as mlx_emb_generate
+
+        model, tokenizer = provider
+        for start in range(0, len(texts), batch_size):
+            sub = texts[start : start + batch_size]
+            res = mlx_emb_generate(model, tokenizer, texts=sub, max_length=512, padding=True, truncation=True)
+            emb = np.asarray(res.text_embeds if hasattr(res, "text_embeds") else res, dtype=np.float32)
+            norms = np.linalg.norm(emb, axis=1, keepdims=True)
+            emb = (emb / np.maximum(norms, 1e-12)).astype(np.float16)
+            out_chunks.append(emb)
+            if (start // batch_size) % 8 == 0:
+                mx.clear_cache()
+            done = start + len(sub)
+            if done == len(texts) or done % report_step < batch_size:
+                elapsed = time.perf_counter() - t0
+                print(f"  [MLX {cache_name}] {done:,}/{len(texts):,} ({done/max(elapsed, 1e-6):.1f}/s, {elapsed:.1f}s)")
 
     arr = np.vstack(out_chunks)
     np.savez_compressed(cache_file, vecs=arr)
     print(f"[Cache] Saved {cache_file.name}: shape={arr.shape}")
-    return arr
+    return apply_mrl_dim(arr, target_dim)
 
 
 def seed_documents_and_chunks(
@@ -215,10 +285,21 @@ def seed_documents_and_chunks(
     db: str,
     docs: list[dict[str, Any]],
     chunk_vecs: np.ndarray,
+    *,
+    model_repo: str = MLX_MODEL,
 ) -> None:
     t0 = time.perf_counter()
-    # Drop HNSW during bulk seed, then recreate once (much faster and cleaner HNSW graph!)
-    psql_exec(container, db, "DROP INDEX IF EXISTS knowledgebase.idx_kb_chunks_hnsw_g_1024;")
+    dim = int(chunk_vecs.shape[1])
+    # Drop default HNSW indexes during bulk seed, then build exact halfvec(dim) index once.
+    psql_exec(
+        container,
+        db,
+        f"""
+        DROP INDEX IF EXISTS knowledgebase.idx_kb_chunks_hnsw_g_1024;
+        DROP INDEX IF EXISTS knowledgebase.idx_kb_chunks_hnsw_g_1536;
+        DROP INDEX IF EXISTS knowledgebase.idx_kb_chunks_hnsw_g_{dim};
+        """,
+    )
 
     vec_i = 0
     batch_sql: list[str] = ["BEGIN;"]
@@ -239,7 +320,7 @@ def seed_documents_and_chunks(
                 "fts_config": d["fts_config"],
                 "document_key": d["document_key"],
                 "passage_group_id": d.get("passage_group_id"),
-                "model": MLX_MODEL,
+                "model": model_repo,
             }, ensure_ascii=False)
             ch_vals.append(
                 f"((SELECT id FROM ins), {ci}, {sql_escape(ch)}, "
@@ -257,7 +338,7 @@ def seed_documents_and_chunks(
             + ",".join(ch_vals) + ";"
         )
         docs_in_batch += 1
-        if docs_in_batch >= 250:
+        if docs_in_batch >= 200:
             batch_sql.append("COMMIT;")
             psql_exec(container, db, "\n".join(batch_sql))
             batch_sql = ["BEGIN;"]
@@ -267,21 +348,17 @@ def seed_documents_and_chunks(
         batch_sql.append("COMMIT;")
         psql_exec(container, db, "\n".join(batch_sql))
 
-    # Recreate canonical halfvec(1024) HNSW index and ANALYZE
+    # Build canonical halfvec(dim) HNSW index via ensure_vector_index() and ANALYZE
     psql_exec(
         container,
         db,
-        """
-        CREATE INDEX IF NOT EXISTS idx_kb_chunks_hnsw_g_1024
-            ON knowledgebase.chunks
-            USING hnsw (((embedding)::halfvec(1024)) halfvec_cosine_ops)
-            WITH (m = 16, ef_construction = 64)
-            WHERE tenant_id IS NULL AND vector_dims(embedding) = 1024;
+        f"""
+        SELECT knowledgebase.ensure_vector_index({dim});
         ANALYZE knowledgebase.documents;
         ANALYZE knowledgebase.chunks;
         """,
     )
-    print(f"[{db}] Seeded {len(docs):,} docs / {total_chunks:,} chunks + built halfvec(1024) HNSW + GIN in {time.perf_counter() - t0:.1f}s")
+    print(f"[{db}] Seeded {len(docs):,} docs / {total_chunks:,} chunks + built halfvec({dim}) HNSW + GIN in {time.perf_counter() - t0:.1f}s")
 
 
 def execute_sql_queries_batched(
@@ -300,6 +377,7 @@ def execute_sql_queries_batched(
     """Run all queries for one mode inside PostgreSQL under ROLE anon + kb_live_ token."""
     all_results: list[dict[str, Any]] = []
     t_start = time.perf_counter()
+    dim = int(query_vecs.shape[1])
 
     text_agg = (
         "COALESCE(array_agg(left(t.chunk_text, 1500) ORDER BY t.ord) FILTER (WHERE t.ord <= 5), '{}')"
@@ -310,7 +388,7 @@ def execute_sql_queries_batched(
     for start in range(0, len(queries), batch_size):
         sub_q = queries[start : start + batch_size]
         sql_parts = [
-            "CREATE TEMP TABLE q_in (qid INT PRIMARY KEY, fts_cfg TEXT, q_text TEXT, q_vec VECTOR(1024));",
+            f"CREATE TEMP TABLE q_in (qid INT PRIMARY KEY, fts_cfg TEXT, q_text TEXT, q_vec VECTOR({dim}));",
             "GRANT SELECT ON TABLE q_in TO anon;",
         ]
         vals = []
@@ -318,7 +396,7 @@ def execute_sql_queries_batched(
             qid = start + offset
             vals.append(
                 f"({qid}, {sql_escape(qa['fts_config'])}, {sql_escape(qa['question'])}, "
-                f"{sql_escape(vec_literal(query_vecs[qid]))}::vector(1024))"
+                f"{sql_escape(vec_literal(query_vecs[qid]))}::vector({dim}))"
             )
             if len(vals) >= 100:
                 sql_parts.append("INSERT INTO q_in VALUES " + ",".join(vals) + ";")
@@ -603,9 +681,19 @@ def compute_xquad_metrics(
     }
 
 
-def run_tydi_suite(container: str, provider_holder: list[MlxQwenEmbeddingProvider | None]) -> dict[str, Any]:
+def run_tydi_suite(
+    container: str,
+    provider_holder: list[Any],
+    *,
+    preset_name: str,
+    model_repo: str,
+    backend: str,
+    use_instruction: bool,
+    batch_size: int,
+    target_dim: int | None = None,
+) -> dict[str, Any]:
     print("\n" + "=" * 95)
-    print("  1. FULL TYDI QA GOLD PASSAGE BENCHMARK (ALL 4,488 DOCS / ALL 5,077 QUESTIONS / 9 LANGUAGES)")
+    print(f"  1. FULL TYDI QA GOLD PASSAGE BENCHMARK [{preset_name}: {model_repo}]")
     print("=" * 95)
 
     docs_dir = TYDI_CORPUS_DIR / "documents"
@@ -647,15 +735,36 @@ def run_tydi_suite(container: str, provider_holder: list[MlxQwenEmbeddingProvide
 
     print(f"[TyDi QA] Full corpus: {len(docs_records):,} docs, {len(chunk_texts_to_embed):,} chunks, {len(qa_items):,} queries")
 
-    chunk_vecs = embed_texts_cached("tydi_full_chunks_qwen3_06b", chunk_texts_to_embed, provider_holder)
-    query_prompts = [f"Instruct: {QUERY_INSTRUCTION}\nQuery: {qa['question']}" for qa in qa_items]
-    query_vecs = embed_texts_cached("tydi_full_queries_qwen3_06b", query_prompts, provider_holder)
+    chunk_vecs = embed_texts_cached(
+        f"tydi_full_chunks_{preset_name}",
+        chunk_texts_to_embed,
+        provider_holder,
+        model_repo=model_repo,
+        backend=backend,
+        batch_size=batch_size,
+        target_dim=target_dim,
+    )
+    query_prompts = (
+        [f"Instruct: {QUERY_INSTRUCTION}\nQuery: {qa['question']}" for qa in qa_items]
+        if use_instruction
+        else [qa["question"] for qa in qa_items]
+    )
+    query_vecs = embed_texts_cached(
+        f"tydi_full_queries_{preset_name}",
+        query_prompts,
+        provider_holder,
+        model_repo=model_repo,
+        backend=backend,
+        batch_size=batch_size,
+        target_dim=target_dim,
+    )
+    dim = int(chunk_vecs.shape[1])
 
     db = "bench_tydi_full"
     init_easy_rag_db(container, db)
-    seed_documents_and_chunks(container, db, docs_records, chunk_vecs)
+    seed_documents_and_chunks(container, db, docs_records, chunk_vecs, model_repo=model_repo)
     index_sizes = get_index_sizes(container, db)
-    print(f"[TyDi QA] Index sizes: HNSW={index_sizes['hnsw_mb']} MB, GIN={index_sizes['gin_mb']} MB, All={index_sizes['all_indexes_mb']} MB")
+    print(f"[TyDi QA] Index sizes (dim={dim}): HNSW={index_sizes['hnsw_mb']} MB, GIN={index_sizes['gin_mb']} MB, All={index_sizes['all_indexes_mb']} MB")
 
     modes_out: dict[str, Any] = {}
     for mode in ("vector", "fts", "hybrid"):
@@ -673,14 +782,25 @@ def run_tydi_suite(container: str, provider_holder: list[MlxQwenEmbeddingProvide
         "chunks": len(chunk_texts_to_embed),
         "queries": len(qa_items),
         "languages": 9,
+        "dim": dim,
         "index_sizes": index_sizes,
         "modes": modes_out,
     }
 
 
-def run_xquad_suite(container: str, provider_holder: list[MlxQwenEmbeddingProvider | None]) -> dict[str, Any]:
+def run_xquad_suite(
+    container: str,
+    provider_holder: list[Any],
+    *,
+    preset_name: str,
+    model_repo: str,
+    backend: str,
+    use_instruction: bool,
+    batch_size: int,
+    target_dim: int | None = None,
+) -> dict[str, Any]:
     print("\n" + "=" * 95)
-    print("  2. FULL MLAIRE-XQuAD BENCHMARK (ALL 12 PARALLEL LANGUAGES / 2,880 PASSAGES / 14,280 QUERIES)")
+    print(f"  2. FULL MLAIRE-XQuAD BENCHMARK [{preset_name}: {model_repo}]")
     print("=" * 95)
 
     passages_path, queries_path = fetch_xquad_corpus(XQUAD_CORPUS_DIR)
@@ -708,15 +828,36 @@ def run_xquad_suite(container: str, provider_holder: list[MlxQwenEmbeddingProvid
 
     print(f"[MLAIRE-XQuAD] Full corpus: {len(docs_records):,} docs, {len(chunk_texts_to_embed):,} chunks, {len(queries):,} queries")
 
-    chunk_vecs = embed_texts_cached("xquad_full_chunks_qwen3_06b", chunk_texts_to_embed, provider_holder)
-    query_prompts = [f"Instruct: {QUERY_INSTRUCTION}\nQuery: {q['question']}" for q in queries]
-    query_vecs = embed_texts_cached("xquad_full_queries_qwen3_06b", query_prompts, provider_holder)
+    chunk_vecs = embed_texts_cached(
+        f"xquad_full_chunks_{preset_name}",
+        chunk_texts_to_embed,
+        provider_holder,
+        model_repo=model_repo,
+        backend=backend,
+        batch_size=batch_size,
+        target_dim=target_dim,
+    )
+    query_prompts = (
+        [f"Instruct: {QUERY_INSTRUCTION}\nQuery: {q['question']}" for q in queries]
+        if use_instruction
+        else [q["question"] for q in queries]
+    )
+    query_vecs = embed_texts_cached(
+        f"xquad_full_queries_{preset_name}",
+        query_prompts,
+        provider_holder,
+        model_repo=model_repo,
+        backend=backend,
+        batch_size=batch_size,
+        target_dim=target_dim,
+    )
+    dim = int(chunk_vecs.shape[1])
 
     db = "bench_xquad_full"
     init_easy_rag_db(container, db)
-    seed_documents_and_chunks(container, db, docs_records, chunk_vecs)
+    seed_documents_and_chunks(container, db, docs_records, chunk_vecs, model_repo=model_repo)
     index_sizes = get_index_sizes(container, db)
-    print(f"[MLAIRE-XQuAD] Index sizes: HNSW={index_sizes['hnsw_mb']} MB, GIN={index_sizes['gin_mb']} MB, All={index_sizes['all_indexes_mb']} MB")
+    print(f"[MLAIRE-XQuAD] Index sizes (dim={dim}): HNSW={index_sizes['hnsw_mb']} MB, GIN={index_sizes['gin_mb']} MB, All={index_sizes['all_indexes_mb']} MB")
 
     modes_out: dict[str, Any] = {}
     for mode in ("vector", "fts", "hybrid"):
@@ -734,18 +875,20 @@ def run_xquad_suite(container: str, provider_holder: list[MlxQwenEmbeddingProvid
         "chunks": len(chunk_texts_to_embed),
         "queries": len(queries),
         "languages": 12,
+        "dim": dim,
         "index_sizes": index_sizes,
         "modes": modes_out,
     }
 
 
 def format_markdown_report(results: dict[str, Any]) -> str:
+    dim = results.get("embedding_dim") or results.get("xquad", {}).get("dim") or results.get("tydi", {}).get("dim") or 1024
     lines: list[str] = [
         f"# Supabase Easy RAG v{results.get('version', '0.9.1')} — Strict Multilingual Retrieval Benchmarks",
         "",
         f"- **Generated:** `{results['timestamp']}`",
-        f"- **Embeddings:** `{results['embedding_model']}` (1024-dim, Apple Silicon MLX)",
-        f"- **Database:** PostgreSQL 16 + pgvector (`halfvec(1024)` partial HNSW + weighted GIN FTS, `v{results.get('version', '0.9.1')}`)",
+        f"- **Embeddings:** `{results['embedding_model']}` ({dim}-dim, Apple Silicon MLX)",
+        f"- **Database:** PostgreSQL 16 + pgvector (`halfvec({dim})` partial HNSW + weighted GIN FTS, `v{results.get('version', '0.9.1')}`)",
         "- **Access Mode:** `ROLE anon` + scoped `kb_live_` token (zero `service_role`)",
         "",
     ]
@@ -825,13 +968,30 @@ def format_markdown_report(results: dict[str, Any]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Strict Full-Dataset MLAIRE-XQuAD & TyDi QA Benchmarks")
     parser.add_argument("--suite", choices=("all", "tydi", "xquad"), default="all")
+    parser.add_argument("--preset", choices=tuple(MODEL_PRESETS.keys()), default="qwen3_06b")
+    parser.add_argument("--dim", type=int, default=None, help="Optional MRL target dimension (slices & L2-normalizes)")
+    parser.add_argument("--output-tag", default=None, help="Optional filename suffix for reports")
     parser.add_argument("--container", default="easy_rag_strict_bench_pg")
     args = parser.parse_args()
 
-    provider_holder: list[MlxQwenEmbeddingProvider | None] = [None]
+    preset = MODEL_PRESETS[args.preset]
+    model_repo = preset["repo"]
+    backend = preset["backend"]
+    use_instruction = preset["use_instruction"]
+    batch_size = preset["batch_size"]
+
+    tag = args.output_tag
+    if tag is None and (args.preset != "qwen3_06b" or args.dim is not None):
+        tag = f"{args.preset}_{args.dim}d" if args.dim else args.preset
+
+    provider_holder: list[Any] = [None]
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    json_path = OUTPUT_DIR / "strict_benchmark_report.json"
-    md_path = OUTPUT_DIR / "STRICT_BENCHMARK_REPORT.md"
+    if tag:
+        json_path = OUTPUT_DIR / f"strict_benchmark_report_{tag}.json"
+        md_path = OUTPUT_DIR / f"STRICT_BENCHMARK_REPORT_{tag}.md"
+    else:
+        json_path = OUTPUT_DIR / "strict_benchmark_report.json"
+        md_path = OUTPUT_DIR / "STRICT_BENCHMARK_REPORT.md"
 
     existing: dict[str, Any] = {}
     if args.suite != "all" and json_path.exists():
@@ -843,16 +1003,38 @@ def main() -> None:
     results: dict[str, Any] = {
         **existing,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-        "embedding_model": MLX_MODEL,
+        "preset": args.preset,
+        "embedding_model": model_repo,
+        "embedding_dim": args.dim,
         "version": "0.9.1",
     }
 
     start_postgres_container(args.container)
     try:
         if args.suite in ("all", "tydi"):
-            results["tydi"] = run_tydi_suite(args.container, provider_holder)
+            results["tydi"] = run_tydi_suite(
+                args.container,
+                provider_holder,
+                preset_name=args.preset,
+                model_repo=model_repo,
+                backend=backend,
+                use_instruction=use_instruction,
+                batch_size=batch_size,
+                target_dim=args.dim,
+            )
+            results["embedding_dim"] = results["tydi"]["dim"]
         if args.suite in ("all", "xquad"):
-            results["xquad"] = run_xquad_suite(args.container, provider_holder)
+            results["xquad"] = run_xquad_suite(
+                args.container,
+                provider_holder,
+                preset_name=args.preset,
+                model_repo=model_repo,
+                backend=backend,
+                use_instruction=use_instruction,
+                batch_size=batch_size,
+                target_dim=args.dim,
+            )
+            results["embedding_dim"] = results["xquad"]["dim"]
     finally:
         subprocess.run(["docker", "rm", "-f", args.container], capture_output=True)
 

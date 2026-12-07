@@ -17,7 +17,7 @@ A production-ready Hybrid RAG engine built natively on PostgreSQL & Supabase. Co
 - **Embedding-Agnostic & Multi-Dimension:** Use any embedding provider or dimension (`1024d`, `1536d`, `2560d`, …) in one schema with dynamic per-tenant partial `halfvec` HNSW indexes (~50% lower RAM than `vector`).
 - **Parent-Context Expansion:** Retrieve granular chunks for search precision, then hydrate full parent sections or documents in a single sub-millisecond RPC (`expand_context`).
 - **Database-Native Security (Zero `service_role`):** One unified access rule governs both table RLS and search RPCs for Supabase Auth users and scoped read-only `kb_live_` agent tokens. `sb_secret_*` and `service_role` keys are strictly rejected.
-- **Faceted Navigation & CNF Filtering:** Hierarchical facet trees (`get_facets`) with tenant-isolated dynamic counts, plus CNF boolean filtering (`AND`, `OR`, `NOT`, and soft `prefer` boost) via `FacetFilter`.
+- **Faceted Navigation & Adaptive CNF Filtering:** Hierarchical facet trees (`get_facets`) with tenant-isolated dynamic counts, CNF boolean filtering (`AND`, `OR`, `NOT`, soft `prefer` boost) via `FacetFilter`, and automatic exact pre-filtering on selective facets (`<= 3,000` chunks → 100% recall without HNSW post-filter starvation).
 - **Native Supabase Migrations:** Deployed directly with `supabase db push` (or exported via `easy-rag init-sql`).
 
 ---

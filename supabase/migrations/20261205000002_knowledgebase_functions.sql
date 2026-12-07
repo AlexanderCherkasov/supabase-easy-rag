@@ -526,6 +526,7 @@ DECLARE
     v_vec_cte TEXT;
     v_fts_ctes TEXT;
     v_doc_filter TEXT;
+    v_fts_doc_filter TEXT;
     v_acl_filter TEXT := '';
     v_facet_sql TEXT := '';
     v_prefer_sql TEXT := '0.0';
@@ -537,6 +538,15 @@ DECLARE
     v_eff_tenant_id UUID := p_tenant_id;
     v_eff_include_global BOOLEAN := COALESCE(p_include_global, TRUE);
     v_eff_all_tenants BOOLEAN := (p_tenant_id IS NULL);
+    v_prefilter_threshold INT := 3000;
+    v_use_prefilter BOOLEAN := FALSE;
+    v_prefilter_doc_ids UUID[] := '{}'::uuid[];
+    v_prefilter_chunk_count INT := 0;
+    v_seed_facet_ids UUID[];
+    v_found_all INT := 0;
+    v_best_group_count INT := 2147483647;
+    v_cur_group_ids UUID[];
+    v_cur_group_count INT;
 BEGIN
     IF p_query_embedding IS NULL AND (p_query IS NULL OR btrim(p_query) = '') THEN
         RAISE EXCEPTION 'Query text or query embedding is required';
@@ -682,8 +692,140 @@ BEGIN
         FROM knowledgebase.build_fts_queries(p_query, p_fts_config) q;
     END IF;
 
+    v_fts_doc_filter := v_doc_filter;
+
+    -- Adaptive pre-filter for selective positive facet filters (e.g. 1 equipment model = 200-3k chunks
+    -- inside a 500k-chunk corpus): when <= v_prefilter_threshold chunks match, both vector search
+    -- (exact cosine over idx_kb_chunks_doc_id -> 100% recall, zero HNSW iterative_scan starvation)
+    -- and FTS (BitmapAnd of idx_kb_chunks_fts & idx_kb_chunks_doc_id) restrict strictly to matched_docs.
+    -- Broad facets (> threshold) fall straight through to partial halfvec HNSW + GIN.
+    IF v_ff.all_keys IS NOT NULL OR jsonb_array_length(v_ff.any_groups) > 0 THEN
+        IF v_ff.all_keys IS NOT NULL THEN
+            SELECT COUNT(*) INTO v_found_all
+            FROM knowledgebase.facets
+            WHERE facet_key = ANY(v_ff.all_keys);
+
+            IF v_found_all < cardinality(v_ff.all_keys) THEN
+                v_use_prefilter := TRUE;
+                v_prefilter_doc_ids := '{}'::uuid[];
+            ELSE
+                SELECT ARRAY[f.id] INTO v_seed_facet_ids
+                FROM knowledgebase.facets f
+                WHERE f.facet_key = ANY(v_ff.all_keys)
+                ORDER BY (
+                    SELECT COUNT(*) FROM (
+                        SELECT 1 FROM knowledgebase.document_facets df
+                        WHERE df.facet_id = f.id
+                        LIMIT 501
+                    ) s
+                ) ASC
+                LIMIT 1;
+            END IF;
+        ELSE
+            FOR v_grp IN SELECT elem FROM jsonb_array_elements(v_ff.any_groups) AS elem LOOP
+                SELECT ARRAY(
+                    SELECT f.id
+                    FROM knowledgebase.facets f
+                    WHERE f.facet_key = ANY(ARRAY(SELECT jsonb_array_elements_text(v_grp)))
+                ) INTO v_cur_group_ids;
+
+                IF COALESCE(cardinality(v_cur_group_ids), 0) = 0 THEN
+                    v_use_prefilter := TRUE;
+                    v_prefilter_doc_ids := '{}'::uuid[];
+                    EXIT;
+                END IF;
+
+                SELECT COUNT(*) INTO v_cur_group_count
+                FROM (
+                    SELECT 1 FROM knowledgebase.document_facets df
+                    WHERE df.facet_id = ANY(v_cur_group_ids)
+                    LIMIT 501
+                ) s;
+
+                IF v_cur_group_count < v_best_group_count THEN
+                    v_best_group_count := v_cur_group_count;
+                    v_seed_facet_ids := v_cur_group_ids;
+                END IF;
+            END LOOP;
+        END IF;
+
+        IF NOT v_use_prefilter AND COALESCE(cardinality(v_seed_facet_ids), 0) > 0 THEN
+            EXECUTE format($pf$
+                WITH seed_docs AS (
+                    SELECT DISTINCT df.document_id AS id
+                    FROM knowledgebase.document_facets df
+                    WHERE df.facet_id = ANY($1)
+                ),
+                matched_docs AS MATERIALIZED (
+                    SELECT d.id
+                    FROM seed_docs sd
+                    JOIN knowledgebase.documents d ON d.id = sd.id
+                    WHERE (
+                          ($5 AND d.tenant_id IS NULL
+                           AND (d.scope_id IS NULL OR $4 IS NULL OR d.scope_id = $4))
+                          OR (d.tenant_id IS NOT NULL
+                              AND ($3 IS NULL OR d.tenant_id = $3)
+                              AND ($4 IS NULL OR d.scope_id = $4))
+                      )
+                      AND (
+                          ($2 IS NOT NULL AND d.top_level_category = ANY($2))
+                          OR ($2 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
+                      )%s%s
+                ),
+                sampled_chunks AS (
+                    SELECT 1
+                    FROM matched_docs md
+                    JOIN knowledgebase.chunks c ON c.document_id = md.id
+                    LIMIT %s
+                )
+                SELECT
+                    (SELECT COUNT(*)::INT FROM sampled_chunks),
+                    CASE
+                        WHEN (SELECT COUNT(*) FROM sampled_chunks) <= %s
+                        THEN COALESCE((SELECT ARRAY_AGG(id) FROM matched_docs), '{}'::uuid[])
+                        ELSE '{}'::uuid[]
+                    END
+            $pf$, v_facet_sql, v_acl_filter, v_prefilter_threshold + 1, v_prefilter_threshold)
+            INTO v_prefilter_chunk_count, v_prefilter_doc_ids
+            USING v_seed_facet_ids, p_allowed_categories, p_tenant_id, p_scope_id,
+                  COALESCE(p_include_global, TRUE);
+
+            IF v_prefilter_chunk_count <= v_prefilter_threshold THEN
+                v_use_prefilter := TRUE;
+            END IF;
+        END IF;
+    END IF;
+
+    IF v_use_prefilter THEN
+        IF COALESCE(cardinality(v_prefilter_doc_ids), 0) = 0 THEN
+            v_fts_doc_filter := 'FALSE';
+        ELSE
+            v_fts_doc_filter := format('c.document_id = ANY(%L::uuid[])', v_prefilter_doc_ids);
+        END IF;
+    END IF;
+
     IF v_query_dim IS NOT NULL THEN
-        IF v_eff_tenant_id IS NULL AND NOT v_eff_all_tenants AND v_eff_include_global THEN
+        IF v_use_prefilter AND COALESCE(cardinality(v_prefilter_doc_ids), 0) = 0 THEN
+            v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank, NULL::TSVECTOR AS search_vector WHERE FALSE';
+        ELSIF v_use_prefilter THEN
+            -- Exact pre-filtered cosine scan over idx_kb_chunks_doc_id (the + 0.0 expression prevents
+            -- Postgres from picking the global HNSW graph and guarantees 100% exact recall).
+            v_vec_cte := format($v$
+                SELECT
+                    c.id AS chunk_id,
+                    (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))))::DOUBLE PRECISION AS vector_similarity,
+                    ROW_NUMBER() OVER (ORDER BY ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) + 0.0) AS vector_rank,
+                    c.search_vector
+                FROM knowledgebase.chunks c
+                WHERE c.document_id = ANY(%2$L::uuid[])
+                  AND c.embedding IS NOT NULL
+                  AND vector_dims(c.embedding) = %1$s
+                  AND ($2 IS NULL OR (c.metadata ->> 'model') = $2)
+                  AND ($3 IS NULL OR (1 - ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s)))) >= $3)
+                ORDER BY ((c.embedding::halfvec(%1$s)) <=> ($1::halfvec(%1$s))) + 0.0
+                LIMIT $4
+            $v$, v_query_dim, v_prefilter_doc_ids);
+        ELSIF v_eff_tenant_id IS NULL AND NOT v_eff_all_tenants AND v_eff_include_global THEN
             -- Global-only: hits partial HNSW idx_kb_chunks_hnsw_g_<dim>
             v_vec_cte := format($v$
                 SELECT
@@ -789,7 +931,13 @@ BEGIN
         v_vec_cte := 'SELECT NULL::UUID AS chunk_id, NULL::DOUBLE PRECISION AS vector_similarity, NULL::BIGINT AS vector_rank, NULL::TSVECTOR AS search_vector WHERE FALSE';
     END IF;
 
-    IF v_query_dim IS NOT NULL AND (v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL) THEN
+    IF v_use_prefilter AND COALESCE(cardinality(v_prefilter_doc_ids), 0) = 0 THEN
+        v_fts_ctes := $f$
+        fts_candidates AS (
+            SELECT NULL::UUID AS chunk_id, NULL::REAL AS fts_score, FALSE AS is_strict, NULL::BIGINT AS text_rank WHERE FALSE
+        )
+        $f$;
+    ELSIF v_query_dim IS NOT NULL AND (v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL) THEN
         -- Hybrid mode: global strict-AND GIN scan (catches exact rare tokens outside HNSW top-K)
         -- PLUS zero-I/O in-pool relaxed-OR lexical rescoring over the materialized HNSW candidates.
         v_fts_ctes := format($f$
@@ -821,7 +969,7 @@ BEGIN
             ORDER BY fs.is_strict DESC, fs.fts_score DESC, fs.chunk_id ASC
             LIMIT $4
         )
-        $f$, v_doc_filter);
+        $f$, v_fts_doc_filter);
     ELSIF v_tsquery_strict IS NOT NULL OR v_tsquery_or IS NOT NULL THEN
         -- FTS-only mode: strict-AND GIN scan with corpus-wide relaxed-OR fallback when strict returns 0 rows.
         v_fts_ctes := format($f$
@@ -851,7 +999,7 @@ BEGIN
             ORDER BY fs.fts_score DESC, fs.chunk_id ASC
             LIMIT $4
         )
-        $f$, v_doc_filter);
+        $f$, v_fts_doc_filter);
     ELSE
         v_fts_ctes := $f$
         fts_candidates AS (

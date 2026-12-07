@@ -263,6 +263,31 @@ class FacetFilterLivePostgresTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Unknown key in p_facet_filter", res.stderr)
 
+    def test_nonexistent_facet_key_short_circuits_cleanly(self):
+        self.assertEqual(self._search_titles(F("ff_model:does_not_exist")), [])
+        self.assertEqual(self._search_titles(F.all("ff_lang:ru", "ff_model:does_not_exist")), [])
+
+    def test_narrow_facet_uses_prefilter_doc_id_index_plan(self):
+        vec_literal = "[" + ",".join(["0.5"] * 1024) + "]"
+        res = self._psql(
+            f"""
+            LOAD 'auto_explain';
+            SET auto_explain.log_min_duration = 0;
+            SET auto_explain.log_nested_statements = on;
+            SET client_min_messages = log;
+            SELECT document_title
+            FROM knowledgebase.search_vector(
+                p_query_embedding => '{vec_literal}'::vector,
+                p_match_count => 5,
+                p_facet_filter => '{{"all": ["ff_lang:he"]}}'::jsonb
+            );
+            """
+        )
+        self.assertIn("HE Sleep 3-5", res.stdout)
+        # Adaptive pre-filter executes exact cosine over pre-resolved document_ids (no HNSW post-filter scan).
+        self.assertIn("document_id = ANY", res.stderr)
+        self.assertNotIn("idx_kb_chunks_hnsw_g_1024", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

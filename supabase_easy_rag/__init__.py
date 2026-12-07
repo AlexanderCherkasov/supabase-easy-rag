@@ -17,7 +17,7 @@ from supabase_easy_rag.core.models import (
     SectionDefinition,
 )
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 
 __all__ = [

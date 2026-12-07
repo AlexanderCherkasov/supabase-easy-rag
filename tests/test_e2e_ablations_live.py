@@ -177,7 +177,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
         SELECT document_title FROM knowledgebase.search_hybrid(
             p_query := 'quantum cryptography protocol'::text,
             p_query_embedding := NULL::vector,
-            p_facet_keys := ARRAY['test_ai', 'test_databases'],
+            p_facet_filter := '["test_ai", "test_databases"]'::jsonb,
             p_vector_weight := 0.0,
             p_text_weight := 1.0,
             p_match_count := 1
@@ -236,7 +236,7 @@ class TestLiveAblationsE2E(unittest.TestCase):
         SELECT document_title FROM knowledgebase.search_hybrid(
             p_query := 'neural reasoning'::text,
             p_query_embedding := array_cat(array_fill(1.0, ARRAY[768]), array_fill(0.0, ARRAY[768]))::vector,
-            p_facet_keys := ARRAY['test_databases'],
+            p_facet_filter := '{"all": ["test_databases"]}'::jsonb,
             p_match_count := 5
         );
         """

@@ -108,14 +108,14 @@ class PrincipalResolution(unittest.TestCase):
 class Payloads(unittest.TestCase):
     def test_hybrid_payload(self):
         client, rec = _client(tenant_id=TENANT)
-        client.search_hybrid("q", match_count=3, facet_keys=["f"], allowed_categories=["a"], rrf_k=10)
+        client.search_hybrid("q", match_count=3, facet_filter=["f"], allowed_categories=["a"], rrf_k=10)
         fn, p = rec.calls[0]
         self.assertEqual(fn, "search_hybrid")
         self.assertEqual(p["p_query"], "q")
         self.assertEqual(p["p_query_embedding"], [0.1, 0.2, 0.3])
         self.assertEqual(p["p_model_name"], "test-model")
         self.assertEqual((p["p_match_count"], p["p_rrf_k"], p["p_tenant_id"]), (3, 10, TENANT))
-        self.assertEqual((p["p_facet_keys"], p["p_allowed_categories"]), (["f"], ["a"]))
+        self.assertEqual((p["p_facet_filter"], p["p_allowed_categories"]), ({"any": ["f"]}, ["a"]))
 
     def test_vector_and_fts_payloads_only_carry_their_parameters(self):
         client, rec = _client()

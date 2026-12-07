@@ -9,6 +9,7 @@ from supabase_easy_rag.core.exceptions import (
     EasyRagConfigurationError,
     EasyRagError,
 )
+from supabase_easy_rag.core.filters import FacetFilter, FacetFilterInput, normalize_facet_filter
 from supabase_easy_rag.core.models import (
     FacetDefinition,
     ParsedDocument,
@@ -16,7 +17,7 @@ from supabase_easy_rag.core.models import (
     SectionDefinition,
 )
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 
 __all__ = [
@@ -27,10 +28,13 @@ __all__ = [
     "EasyRagConfigurationError",
     "EasyRagError",
     "FacetDefinition",
+    "FacetFilter",
+    "FacetFilterInput",
     "ParsedDocument",
     "SearchOptions",
     "SearchResult",
     "SectionDefinition",
     "get_config",
+    "normalize_facet_filter",
 ]
 

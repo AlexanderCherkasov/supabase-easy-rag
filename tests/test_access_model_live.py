@@ -259,7 +259,7 @@ class AccessModelLive(unittest.TestCase):
         tok = self.token()
         # First call stamps last_used_at without writing a per-SELECT 'used' audit row
         res = as_principal(
-            f"SELECT knowledgebase.get_facets(NULL, '{tok}') \\g /dev/null\n"
+            f"SELECT knowledgebase.get_facets(p_kb_token => '{tok}') \\g /dev/null\n"
             "SELECT (t.last_used_at IS NOT NULL)::text || ',' || "
             "(SELECT count(*) FROM knowledgebase.access_token_audit a WHERE a.access_token_id = t.id AND a.event_type = 'used')::text "
             f"FROM knowledgebase.access_tokens t WHERE t.token_hash = knowledgebase.hash_access_token('{tok}')",
@@ -268,10 +268,10 @@ class AccessModelLive(unittest.TestCase):
         self.assertEqual(res.stdout.strip().splitlines()[-1], "true,0")
         # Subsequent call within 5 minutes does not overwrite last_used_at
         res2 = as_principal(
-            f"SELECT knowledgebase.get_facets(NULL, '{tok}') \\g /dev/null\n"
+            f"SELECT knowledgebase.get_facets(p_kb_token => '{tok}') \\g /dev/null\n"
             f"SELECT t.last_used_at FROM knowledgebase.access_tokens t WHERE t.token_hash = knowledgebase.hash_access_token('{tok}'); "
             "SELECT pg_sleep(0.02) \\g /dev/null\n"
-            f"SELECT knowledgebase.get_facets(NULL, '{tok}') \\g /dev/null\n"
+            f"SELECT knowledgebase.get_facets(p_kb_token => '{tok}') \\g /dev/null\n"
             f"SELECT t.last_used_at FROM knowledgebase.access_tokens t WHERE t.token_hash = knowledgebase.hash_access_token('{tok}')",
             role="postgres",
         )
@@ -309,7 +309,7 @@ class AccessModelLive(unittest.TestCase):
             self.assertEqual(res_leak.stdout.strip(), "0")
             tok_t1 = self.token(p_tenant_id=f"'{T1}'", p_include_global="false")
             res_tok_leak = as_principal(
-                f"SELECT count(*) FROM knowledgebase.get_facets(NULL, '{tok_t1}') WHERE facet_key = 'acl-t2-only'",
+                f"SELECT count(*) FROM knowledgebase.get_facets(p_kb_token => '{tok_t1}') WHERE facet_key = 'acl-t2-only'",
                 role="anon",
             )
             self.assertEqual(res_tok_leak.stdout.strip(), "0")

@@ -247,7 +247,7 @@ def run_qwen_benchmark(
                     p_kb_token := '{token_val}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
-                    p_facet_keys := NULL::text[],
+                    p_facet_filter := NULL::jsonb,
                     p_min_vector_similarity := NULL::double precision,
                     p_ef_search := NULL::integer
                 );
@@ -259,7 +259,7 @@ def run_qwen_benchmark(
                     p_kb_token := '{token_val}',
                     p_query := '{clean_q_text}',
                     p_match_count := 10,
-                    p_facet_keys := NULL::text[],
+                    p_facet_filter := NULL::jsonb,
                     p_fts_config := '{fts_cfg}'
                 );
                 """
@@ -271,7 +271,7 @@ def run_qwen_benchmark(
                     p_query := '{clean_q_text}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
-                    p_facet_keys := NULL::text[],
+                    p_facet_filter := NULL::jsonb,
                     p_candidate_count := 50,
                     p_rrf_k := 60,
                     p_vector_weight := 1.0,

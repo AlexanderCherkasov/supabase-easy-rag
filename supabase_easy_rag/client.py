@@ -30,6 +30,7 @@ from postgrest._sync.client import SyncPostgrestClient  # type: ignore[reportPri
 
 from supabase_easy_rag.config import EasyRagConfig
 from supabase_easy_rag.core.exceptions import EasyRagAccessError, EasyRagConfigurationError, EasyRagError
+from supabase_easy_rag.core.filters import FacetFilterInput, normalize_facet_filter
 from supabase_easy_rag.core.models import SearchResult
 from supabase_easy_rag.providers.base import BaseEmbeddingProvider
 
@@ -46,7 +47,7 @@ class SearchOptions(TypedDict, total=False):
 
     kb_token: str | None
     match_count: int
-    facet_keys: Sequence[str] | None
+    facet_filter: FacetFilterInput | None
     candidate_count: int | None
     rrf_k: int
     vector_weight: float
@@ -234,7 +235,7 @@ class _ClientCore:
         cfg = self.config
         params: dict[str, Any] = {
             "p_match_count": opts.get("match_count", cfg.default_match_count),
-            "p_facet_keys": list(opts["facet_keys"]) if opts.get("facet_keys") else None,
+            "p_facet_filter": normalize_facet_filter(opts.get("facet_filter")),
             "p_tenant_id": _uuid_or_none(opts.get("tenant_id", self.tenant_id), "tenant_id"),
             "p_scope_id": _uuid_or_none(opts.get("scope_id", self.scope_id), "scope_id"),
             "p_include_global": opts.get("include_global", self.include_global),
@@ -264,8 +265,17 @@ class _ClientCore:
         kb_token = opts["kb_token"] if "kb_token" in opts else self.kb_token
         return "expand_context", {"p_document_ids": doc_ids, "p_kb_token": kb_token}
 
-    def _facets_call(self, facet_type: str | None, kb_token: str | None) -> tuple[str, dict[str, Any]]:
-        return "get_facets", {"p_facet_type": facet_type, "p_kb_token": self.kb_token if kb_token is _UNSET else kb_token}
+    def _facets_call(
+        self,
+        facet_type: str | None,
+        facet_filter: FacetFilterInput | None,
+        kb_token: str | None,
+    ) -> tuple[str, dict[str, Any]]:
+        return "get_facets", {
+            "p_facet_type": facet_type,
+            "p_facet_filter": normalize_facet_filter(facet_filter),
+            "p_kb_token": self.kb_token if kb_token is _UNSET else kb_token,
+        }
 
     @staticmethod
     def _create_token_call(
@@ -332,8 +342,13 @@ class EasyRagClient(_ClientCore):
     def search_fts(self, query: str, **opts: Unpack[SearchOptions]) -> list[SearchResult]:
         return self._search("fts", query, opts)
 
-    def get_facets(self, facet_type: str | None = None, kb_token: str | None = _UNSET) -> list[dict[str, Any]]:
-        return self.rpc(*self._facets_call(facet_type, kb_token)) or []
+    def get_facets(
+        self,
+        facet_type: str | None = None,
+        facet_filter: FacetFilterInput | None = None,
+        kb_token: str | None = _UNSET,
+    ) -> list[dict[str, Any]]:
+        return self.rpc(*self._facets_call(facet_type, facet_filter, kb_token)) or []
 
     def create_token(self, name: str, **kwargs: Any) -> tuple[str, dict[str, Any]]:
         return self._parse_created_token(self.rpc(*self._create_token_call(name, **kwargs)))
@@ -397,8 +412,13 @@ class AsyncEasyRagClient(_ClientCore):
     async def search_fts(self, query: str, **opts: Unpack[SearchOptions]) -> list[SearchResult]:
         return await self._search("fts", query, opts)
 
-    async def get_facets(self, facet_type: str | None = None, kb_token: str | None = _UNSET) -> list[dict[str, Any]]:
-        return await self.rpc(*self._facets_call(facet_type, kb_token)) or []
+    async def get_facets(
+        self,
+        facet_type: str | None = None,
+        facet_filter: FacetFilterInput | None = None,
+        kb_token: str | None = _UNSET,
+    ) -> list[dict[str, Any]]:
+        return await self.rpc(*self._facets_call(facet_type, facet_filter, kb_token)) or []
 
     async def create_token(self, name: str, **kwargs: Any) -> tuple[str, dict[str, Any]]:
         return self._parse_created_token(await self.rpc(*self._create_token_call(name, **kwargs)))

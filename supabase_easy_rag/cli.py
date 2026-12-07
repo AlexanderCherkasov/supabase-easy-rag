@@ -133,15 +133,36 @@ def query_rag(
     min_similarity: float | None = typer.Option(None, "--min-similarity", help="Minimum cosine vector similarity threshold"),
     candidate_count: int | None = typer.Option(None, "--candidate-count", help="Oversampling candidate count"),
     model: str | None = typer.Option(None, "--model", help="Filter search results by embedding model name"),
+    facet_all: list[str] | None = typer.Option(None, "--facet-all", help="Require ALL listed facet keys (repeatable)"),
+    facet_any: list[str] | None = typer.Option(
+        None, "--facet-any", help="Require AT LEAST ONE key from a comma-separated group (repeatable for AND of OR-groups)"
+    ),
+    facet_none: list[str] | None = typer.Option(None, "--facet-none", help="Exclude documents with these facet keys (repeatable)"),
+    facet_prefer: list[str] | None = typer.Option(None, "--facet-prefer", help="Soft-boost documents with these facet keys (repeatable)"),
 ):
     """Query the Supabase RAG engine via RLS (--user-jwt) or scoped API token (--kb-token)."""
+    from supabase_easy_rag.core.filters import FacetFilter
+
     client = _make_client(user_jwt=user_jwt, kb_token=kb_token, tenant_id=tenant_id, scope_id=scope_id)
+
+    any_groups = [
+        [k.strip() for k in grp.split(",") if k.strip()]
+        for grp in (facet_any or [])
+    ]
+    ff = FacetFilter(
+        all_keys=facet_all or (),
+        any_groups=any_groups,
+        none_keys=facet_none or (),
+        prefer_keys=facet_prefer or (),
+    )
+    facet_filter = ff if not ff.is_empty() else None
 
     if mode == "vector":
         results = client.search_vector(
             query_string,
             kb_token=kb_token,
             match_count=match_count,
+            facet_filter=facet_filter,
             min_vector_similarity=min_similarity,
             model_name=model,
         )
@@ -150,6 +171,7 @@ def query_rag(
             query_string,
             kb_token=kb_token,
             match_count=match_count,
+            facet_filter=facet_filter,
             fts_config=fts_config,
         )
     else:
@@ -157,6 +179,7 @@ def query_rag(
             query_string,
             kb_token=kb_token,
             match_count=match_count,
+            facet_filter=facet_filter,
             candidate_count=candidate_count,
             rrf_k=rrf_k,
             vector_weight=vector_weight,

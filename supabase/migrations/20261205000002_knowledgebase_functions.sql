@@ -484,15 +484,20 @@ BEGIN
     END IF;
 END $$;
 
+DROP FUNCTION IF EXISTS knowledgebase.search_hybrid(
+    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT,
+    DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
+);
+
 -- Hybrid search: HNSW vector candidates + strict/relaxed FTS candidates fused with RRF.
--- Candidate documents = readable_document_ids() narrowed by the caller's filters.
--- p_tenant_id / p_scope_id / p_include_global / p_allowed_categories only NARROW what the
+-- Candidate documents = readable documents narrowed by the caller's filters & CNF JSONB facet filter.
+-- p_tenant_id / p_scope_id / p_include_global / p_allowed_categories / p_facet_filter only NARROW what the
 -- principal may read; they never widen it. 'system' is excluded unless explicitly requested.
 CREATE OR REPLACE FUNCTION knowledgebase.search_hybrid(
     p_query TEXT DEFAULT NULL,
     p_query_embedding VECTOR DEFAULT NULL,
     p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
+    p_facet_filter JSONB DEFAULT NULL,
     p_candidate_count INT DEFAULT NULL,
     p_rrf_k INT DEFAULT 60,
     p_vector_weight DOUBLE PRECISION DEFAULT 1.0,
@@ -522,6 +527,11 @@ DECLARE
     v_fts_ctes TEXT;
     v_doc_filter TEXT;
     v_acl_filter TEXT := '';
+    v_facet_sql TEXT := '';
+    v_prefer_sql TEXT := '0.0';
+    v_ff RECORD;
+    v_grp JSONB;
+    v_grp_arr TEXT[];
     v_tok knowledgebase.access_tokens%ROWTYPE;
     v_uid UUID;
     v_eff_tenant_id UUID := p_tenant_id;
@@ -533,6 +543,51 @@ BEGIN
     END IF;
 
     PERFORM knowledgebase._authorize(p_kb_token);
+
+    -- Parse and validate CNF JSONB facet filter once per RPC call (zero per-row JSONB parsing).
+    SELECT * INTO v_ff FROM knowledgebase._normalize_facet_filter(p_facet_filter);
+
+    IF v_ff.all_keys IS NOT NULL THEN
+        v_facet_sql := v_facet_sql || format(
+            ' AND (SELECT COUNT(DISTINCT f.facet_key) FROM knowledgebase.document_facets df'
+            || ' JOIN knowledgebase.facets f ON f.id = df.facet_id'
+            || ' WHERE df.document_id = d.id AND f.facet_key = ANY(%L::text[])) = %s',
+            v_ff.all_keys,
+            cardinality(v_ff.all_keys)
+        );
+    END IF;
+
+    FOR v_grp IN SELECT elem FROM jsonb_array_elements(v_ff.any_groups) AS elem LOOP
+        SELECT ARRAY(SELECT jsonb_array_elements_text(v_grp)) INTO v_grp_arr;
+        v_facet_sql := v_facet_sql || format(
+            ' AND EXISTS (SELECT 1 FROM knowledgebase.document_facets df'
+            || ' JOIN knowledgebase.facets f ON f.id = df.facet_id'
+            || ' WHERE df.document_id = d.id AND f.facet_key = ANY(%L::text[]))',
+            v_grp_arr
+        );
+    END LOOP;
+
+    IF v_ff.none_keys IS NOT NULL THEN
+        v_facet_sql := v_facet_sql || format(
+            ' AND NOT EXISTS (SELECT 1 FROM knowledgebase.document_facets df'
+            || ' JOIN knowledgebase.facets f ON f.id = df.facet_id'
+            || ' WHERE df.document_id = d.id AND f.facet_key = ANY(%L::text[]))',
+            v_ff.none_keys
+        );
+    END IF;
+
+    IF v_ff.prefer_keys IS NOT NULL AND v_ff.prefer_boost > 0.0 THEN
+        v_prefer_sql := format(
+            '(SELECT (%s::DOUBLE PRECISION * COUNT(DISTINCT f.facet_key)::DOUBLE PRECISION / %s::DOUBLE PRECISION)'
+            || ' FROM knowledgebase.chunks pc'
+            || ' JOIN knowledgebase.document_facets df ON df.document_id = pc.document_id'
+            || ' JOIN knowledgebase.facets f ON f.id = df.facet_id'
+            || ' WHERE pc.id = COALESCE(vc.chunk_id, fc.chunk_id) AND f.facet_key = ANY(%L::text[]))',
+            v_ff.prefer_boost,
+            cardinality(v_ff.prefer_keys),
+            v_ff.prefer_keys
+        );
+    END IF;
 
     IF p_kb_token IS NOT NULL THEN
         SELECT * INTO v_tok FROM knowledgebase.active_token();
@@ -605,19 +660,10 @@ BEGIN
               AND (
                   ($11 IS NOT NULL AND d.top_level_category = ANY($11))
                   OR ($11 IS NULL AND d.top_level_category IS DISTINCT FROM 'system')
-              )
-              AND (
-                  $15 IS NULL
-                  OR EXISTS (
-                      SELECT 1
-                      FROM knowledgebase.document_facets df
-                      JOIN knowledgebase.facets f ON f.id = df.facet_id
-                      WHERE df.document_id = d.id AND f.facet_key = ANY($15)
-                  )
-              )%s
+              )%s%s
             OFFSET 0
         )
-    $df$, v_acl_filter);
+    $df$, v_facet_sql, v_acl_filter);
 
     v_candidate_count := LEAST(COALESCE(p_candidate_count, GREATEST(v_limit * 10, 50)), 500);
     IF p_query_embedding IS NOT NULL THEN
@@ -835,6 +881,8 @@ BEGIN
                             WHEN fc.text_rank IS NOT NULL THEN (($8 * 0.10 * LEAST(GREATEST(fc.fts_score::DOUBLE PRECISION, 0.0), 1.0)) / ($9 + fc.text_rank))
                             ELSE 0.0
                         END)
+                        +
+                        (%s)
                     )::DOUBLE PRECISION AS rrf_score
                 FROM vector_candidates vc
                 FULL OUTER JOIN fts_candidates fc ON vc.chunk_id = fc.chunk_id
@@ -851,14 +899,13 @@ BEGIN
             JOIN knowledgebase.documents d ON d.id = c.document_id
             LEFT JOIN knowledgebase.document_sections ds ON ds.id = c.section_id
             ORDER BY tc.rrf_score DESC, d.title ASC
-        $q$, v_vec_cte, v_fts_ctes)
+        $q$, v_vec_cte, v_fts_ctes, v_prefer_sql)
         USING p_query_embedding, p_model_name, p_min_vector_similarity, v_candidate_count,
               v_tsquery_strict, v_tsquery_or,
               GREATEST(COALESCE(p_vector_weight, 1.0), 0.0),
               GREATEST(COALESCE(p_text_weight, 1.0), 0.0),
               GREATEST(COALESCE(p_rrf_k, 60), 1),
-              v_limit, p_allowed_categories, p_tenant_id, p_scope_id, COALESCE(p_include_global, TRUE),
-              p_facet_keys;
+              v_limit, p_allowed_categories, p_tenant_id, p_scope_id, COALESCE(p_include_global, TRUE);
         PERFORM set_config('knowledgebase.token_hash', '', true);
     EXCEPTION WHEN OTHERS THEN
         PERFORM set_config('knowledgebase.token_hash', '', true);
@@ -867,11 +914,15 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS knowledgebase.search_vector(
+    VECTOR, INT, TEXT[], DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
+);
+
 -- Vector-only search (same access and filters as search_hybrid).
 CREATE OR REPLACE FUNCTION knowledgebase.search_vector(
     p_query_embedding VECTOR,
     p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
+    p_facet_filter JSONB DEFAULT NULL,
     p_min_vector_similarity DOUBLE PRECISION DEFAULT NULL,
     p_ef_search INT DEFAULT NULL,
     p_tenant_id UUID DEFAULT NULL,
@@ -886,11 +937,11 @@ LANGUAGE sql
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
     SELECT r.chunk_id, r.document_id, r.section_id, r.document_title, r.section_title, r.chunk_text,
-           r.facet_path, r.metadata, r.vector_score, NULL::REAL, r.vector_score, r.vector_rank, NULL::INT
+           r.facet_path, r.metadata, r.vector_score, NULL::REAL, r.hybrid_score, r.vector_rank, NULL::INT
     FROM knowledgebase.search_hybrid(
         p_query_embedding => p_query_embedding,
         p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
+        p_facet_filter => p_facet_filter,
         p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
         p_text_weight => 0.0,
         p_min_vector_similarity => p_min_vector_similarity,
@@ -902,14 +953,18 @@ AS $$
         p_model_name => p_model_name,
         p_kb_token => p_kb_token
     ) r
-    ORDER BY r.vector_score DESC, r.document_title ASC;
+    ORDER BY r.hybrid_score DESC, r.vector_score DESC, r.document_title ASC;
 $$;
+
+DROP FUNCTION IF EXISTS knowledgebase.search_fts(
+    TEXT, INT, TEXT[], TEXT, UUID, UUID, BOOLEAN, TEXT[], TEXT
+);
 
 -- Full-text-only search (same access and filters as search_hybrid).
 CREATE OR REPLACE FUNCTION knowledgebase.search_fts(
     p_query TEXT,
     p_match_count INT DEFAULT 5,
-    p_facet_keys TEXT[] DEFAULT NULL,
+    p_facet_filter JSONB DEFAULT NULL,
     p_fts_config TEXT DEFAULT 'english',
     p_tenant_id UUID DEFAULT NULL,
     p_scope_id UUID DEFAULT NULL,
@@ -922,12 +977,12 @@ LANGUAGE sql
 SET search_path = pg_catalog, public, extensions, knowledgebase
 AS $$
     SELECT r.chunk_id, r.document_id, r.section_id, r.document_title, r.section_title, r.chunk_text,
-           r.facet_path, r.metadata, NULL::DOUBLE PRECISION, r.text_score, r.text_score::DOUBLE PRECISION,
+           r.facet_path, r.metadata, NULL::DOUBLE PRECISION, r.text_score, r.hybrid_score,
            NULL::INT, r.text_rank
     FROM knowledgebase.search_hybrid(
         p_query => p_query,
         p_match_count => p_match_count,
-        p_facet_keys => p_facet_keys,
+        p_facet_filter => p_facet_filter,
         p_candidate_count => GREATEST(COALESCE(p_match_count, 5), 1),
         p_vector_weight => 0.0,
         p_fts_config => p_fts_config,
@@ -937,12 +992,16 @@ AS $$
         p_allowed_categories => p_allowed_categories,
         p_kb_token => p_kb_token
     ) r
-    ORDER BY r.text_score DESC, r.document_title ASC;
+    ORDER BY r.hybrid_score DESC, r.text_score DESC, r.document_title ASC;
 $$;
 
--- Facet tree with the number of documents the principal can read under each facet.
+DROP FUNCTION IF EXISTS knowledgebase.get_facets(TEXT, TEXT);
+
+-- Facet tree with the number of documents the principal can read under each facet
+-- (optionally narrowed by a CNF JSONB facet filter for dynamic faceted navigation).
 CREATE OR REPLACE FUNCTION knowledgebase.get_facets(
     p_facet_type TEXT DEFAULT NULL,
+    p_facet_filter JSONB DEFAULT NULL,
     p_kb_token TEXT DEFAULT NULL
 )
 RETURNS TABLE (
@@ -962,7 +1021,9 @@ BEGIN
     PERFORM knowledgebase._authorize(p_kb_token);
     BEGIN
         RETURN QUERY
-        WITH readable AS MATERIALIZED (SELECT knowledgebase.readable_document_ids() AS id)
+        WITH readable AS MATERIALIZED (
+            SELECT knowledgebase.readable_document_ids(p_facet_filter => p_facet_filter) AS id
+        )
         SELECT f.id, f.facet_type, f.facet_key, f.label, f.parent_facet_id, f.sort_order,
                COUNT(r.id)
         FROM knowledgebase.facets f
@@ -1030,16 +1091,16 @@ END $$;
 
 -- Search API: anon (with p_kb_token) and authenticated.
 GRANT EXECUTE ON FUNCTION knowledgebase.search_hybrid(
-    TEXT, VECTOR, INT, TEXT[], INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT,
+    TEXT, VECTOR, INT, JSONB, INT, INT, DOUBLE PRECISION, DOUBLE PRECISION, TEXT,
     DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
 ) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.search_vector(
-    VECTOR, INT, TEXT[], DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
+    VECTOR, INT, JSONB, DOUBLE PRECISION, INT, UUID, UUID, BOOLEAN, TEXT[], TEXT, TEXT
 ) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.search_fts(
-    TEXT, INT, TEXT[], TEXT, UUID, UUID, BOOLEAN, TEXT[], TEXT
+    TEXT, INT, JSONB, TEXT, UUID, UUID, BOOLEAN, TEXT[], TEXT
 ) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION knowledgebase.get_facets(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION knowledgebase.get_facets(TEXT, JSONB, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.expand_context(UUID[], TEXT) TO anon, authenticated;
 
 -- Used by RLS policies (evaluated as the calling role) and by clients.

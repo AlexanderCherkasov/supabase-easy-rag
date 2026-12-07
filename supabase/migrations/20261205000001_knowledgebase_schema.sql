@@ -602,14 +602,225 @@ AS $$
         ));
 $$;
 
+-- Validate and normalize a CNF JSONB facet filter:
+--   NULL                                 -> no filter
+--   ["k1", "k2"]                         -> shorthand for {"any": ["k1", "k2"]}
+--   {"all": [...], "any": [...], "any_of": [[...], ...], "none": [...], "prefer": [...], "prefer_boost": 0.0025}
+-- Raises on unknown keys or invalid shapes so typos never silently disable filtering.
+CREATE OR REPLACE FUNCTION knowledgebase._normalize_facet_filter(p_facet_filter JSONB)
+RETURNS TABLE (
+    all_keys TEXT[],
+    any_groups JSONB,
+    none_keys TEXT[],
+    prefer_keys TEXT[],
+    prefer_boost DOUBLE PRECISION
+)
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_obj JSONB;
+    v_bad_key TEXT;
+    v_all TEXT[];
+    v_any TEXT[];
+    v_groups JSONB := '[]'::jsonb;
+    v_grp JSONB;
+    v_grp_arr TEXT[];
+    v_none TEXT[];
+    v_prefer TEXT[];
+    v_boost DOUBLE PRECISION := 0.0025;
+BEGIN
+    IF p_facet_filter IS NULL OR p_facet_filter = 'null'::jsonb THEN
+        all_keys := NULL;
+        any_groups := '[]'::jsonb;
+        none_keys := NULL;
+        prefer_keys := NULL;
+        prefer_boost := 0.0;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    IF jsonb_typeof(p_facet_filter) = 'array' THEN
+        v_obj := jsonb_build_object('any', p_facet_filter);
+    ELSIF jsonb_typeof(p_facet_filter) = 'object' THEN
+        v_obj := p_facet_filter;
+    ELSE
+        RAISE EXCEPTION 'p_facet_filter must be a JSON object or array of facet keys';
+    END IF;
+
+    SELECT k INTO v_bad_key
+    FROM jsonb_object_keys(v_obj) AS k
+    WHERE k NOT IN ('all', 'any', 'any_of', 'none', 'prefer', 'prefer_boost')
+    LIMIT 1;
+    IF v_bad_key IS NOT NULL THEN
+        RAISE EXCEPTION 'Unknown key in p_facet_filter: %', v_bad_key;
+    END IF;
+
+    IF v_obj ? 'all' AND jsonb_typeof(v_obj -> 'all') <> 'null' THEN
+        IF jsonb_typeof(v_obj -> 'all') <> 'array' THEN
+            RAISE EXCEPTION 'p_facet_filter.all must be an array of strings';
+        END IF;
+        SELECT ARRAY(
+            SELECT DISTINCT btrim(elem)
+            FROM jsonb_array_elements_text(v_obj -> 'all') AS elem
+            WHERE btrim(elem) <> ''
+        ) INTO v_all;
+        IF COALESCE(cardinality(v_all), 0) = 0 THEN
+            v_all := NULL;
+        END IF;
+    END IF;
+
+    IF v_obj ? 'any' AND jsonb_typeof(v_obj -> 'any') <> 'null' THEN
+        IF jsonb_typeof(v_obj -> 'any') <> 'array' THEN
+            RAISE EXCEPTION 'p_facet_filter.any must be an array of strings';
+        END IF;
+        SELECT ARRAY(
+            SELECT DISTINCT btrim(elem)
+            FROM jsonb_array_elements_text(v_obj -> 'any') AS elem
+            WHERE btrim(elem) <> ''
+        ) INTO v_any;
+        IF COALESCE(cardinality(v_any), 0) > 0 THEN
+            v_groups := v_groups || jsonb_build_array(to_jsonb(v_any));
+        END IF;
+    END IF;
+
+    IF v_obj ? 'any_of' AND jsonb_typeof(v_obj -> 'any_of') <> 'null' THEN
+        IF jsonb_typeof(v_obj -> 'any_of') <> 'array' THEN
+            RAISE EXCEPTION 'p_facet_filter.any_of must be an array of string arrays';
+        END IF;
+        FOR v_grp IN SELECT elem FROM jsonb_array_elements(v_obj -> 'any_of') AS elem LOOP
+            IF jsonb_typeof(v_grp) <> 'array' THEN
+                RAISE EXCEPTION 'Each element of p_facet_filter.any_of must be an array of strings';
+            END IF;
+            SELECT ARRAY(
+                SELECT DISTINCT btrim(elem)
+                FROM jsonb_array_elements_text(v_grp) AS elem
+                WHERE btrim(elem) <> ''
+            ) INTO v_grp_arr;
+            IF COALESCE(cardinality(v_grp_arr), 0) > 0 THEN
+                v_groups := v_groups || jsonb_build_array(to_jsonb(v_grp_arr));
+            END IF;
+        END LOOP;
+    END IF;
+
+    IF v_obj ? 'none' AND jsonb_typeof(v_obj -> 'none') <> 'null' THEN
+        IF jsonb_typeof(v_obj -> 'none') <> 'array' THEN
+            RAISE EXCEPTION 'p_facet_filter.none must be an array of strings';
+        END IF;
+        SELECT ARRAY(
+            SELECT DISTINCT btrim(elem)
+            FROM jsonb_array_elements_text(v_obj -> 'none') AS elem
+            WHERE btrim(elem) <> ''
+        ) INTO v_none;
+        IF COALESCE(cardinality(v_none), 0) = 0 THEN
+            v_none := NULL;
+        END IF;
+    END IF;
+
+    IF v_obj ? 'prefer' AND jsonb_typeof(v_obj -> 'prefer') <> 'null' THEN
+        IF jsonb_typeof(v_obj -> 'prefer') <> 'array' THEN
+            RAISE EXCEPTION 'p_facet_filter.prefer must be an array of strings';
+        END IF;
+        SELECT ARRAY(
+            SELECT DISTINCT btrim(elem)
+            FROM jsonb_array_elements_text(v_obj -> 'prefer') AS elem
+            WHERE btrim(elem) <> ''
+        ) INTO v_prefer;
+        IF COALESCE(cardinality(v_prefer), 0) = 0 THEN
+            v_prefer := NULL;
+        END IF;
+    END IF;
+
+    IF v_obj ? 'prefer_boost' AND jsonb_typeof(v_obj -> 'prefer_boost') <> 'null' THEN
+        IF jsonb_typeof(v_obj -> 'prefer_boost') <> 'number' THEN
+            RAISE EXCEPTION 'p_facet_filter.prefer_boost must be a number';
+        END IF;
+        v_boost := LEAST(GREATEST((v_obj ->> 'prefer_boost')::DOUBLE PRECISION, 0.0), 0.5);
+    END IF;
+
+    all_keys := v_all;
+    any_groups := v_groups;
+    none_keys := v_none;
+    prefer_keys := v_prefer;
+    prefer_boost := CASE WHEN v_prefer IS NOT NULL THEN v_boost ELSE 0.0 END;
+    RETURN NEXT;
+END;
+$$;
+
+-- Evaluate hard CNF facet predicates (all, any/any_of, none) for one document.
+CREATE OR REPLACE FUNCTION knowledgebase.matches_facet_filter(
+    p_document_id UUID,
+    p_facet_filter JSONB
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_norm RECORD;
+    v_grp JSONB;
+    v_grp_arr TEXT[];
+BEGIN
+    IF p_facet_filter IS NULL OR p_facet_filter = 'null'::jsonb THEN
+        RETURN TRUE;
+    END IF;
+
+    SELECT * INTO v_norm FROM knowledgebase._normalize_facet_filter(p_facet_filter);
+
+    IF v_norm.all_keys IS NOT NULL THEN
+        IF (
+            SELECT COUNT(DISTINCT f.facet_key)
+            FROM knowledgebase.document_facets df
+            JOIN knowledgebase.facets f ON f.id = df.facet_id
+            WHERE df.document_id = p_document_id
+              AND f.facet_key = ANY(v_norm.all_keys)
+        ) < cardinality(v_norm.all_keys) THEN
+            RETURN FALSE;
+        END IF;
+    END IF;
+
+    FOR v_grp IN SELECT elem FROM jsonb_array_elements(v_norm.any_groups) AS elem LOOP
+        SELECT ARRAY(SELECT jsonb_array_elements_text(v_grp)) INTO v_grp_arr;
+        IF NOT EXISTS (
+            SELECT 1
+            FROM knowledgebase.document_facets df
+            JOIN knowledgebase.facets f ON f.id = df.facet_id
+            WHERE df.document_id = p_document_id
+              AND f.facet_key = ANY(v_grp_arr)
+        ) THEN
+            RETURN FALSE;
+        END IF;
+    END LOOP;
+
+    IF v_norm.none_keys IS NOT NULL THEN
+        IF EXISTS (
+            SELECT 1
+            FROM knowledgebase.document_facets df
+            JOIN knowledgebase.facets f ON f.id = df.facet_id
+            WHERE df.document_id = p_document_id
+              AND f.facet_key = ANY(v_norm.none_keys)
+        ) THEN
+            RETURN FALSE;
+        END IF;
+    END IF;
+
+    RETURN TRUE;
+END;
+$$;
+
 -- Readable document ids for the current principal, with caller narrowing filters pushed down
 -- before ACL evaluation so token queries and scoped user queries never scan unrelated tenants/scopes.
+DROP FUNCTION IF EXISTS knowledgebase.readable_document_ids(UUID, UUID, BOOLEAN, TEXT[], TEXT[], BOOLEAN, UUID[]);
+
 CREATE OR REPLACE FUNCTION knowledgebase.readable_document_ids(
     p_tenant_id UUID DEFAULT NULL,
     p_scope_id UUID DEFAULT NULL,
     p_include_global BOOLEAN DEFAULT TRUE,
     p_allowed_categories TEXT[] DEFAULT NULL,
-    p_facet_keys TEXT[] DEFAULT NULL,
+    p_facet_filter JSONB DEFAULT NULL,
     p_exclude_system BOOLEAN DEFAULT FALSE,
     p_document_ids UUID[] DEFAULT NULL
 )
@@ -624,6 +835,10 @@ DECLARE
     v_uid UUID;
     v_include_global BOOLEAN := COALESCE(p_include_global, TRUE);
 BEGIN
+    IF p_facet_filter IS NOT NULL THEN
+        PERFORM 1 FROM knowledgebase._normalize_facet_filter(p_facet_filter);
+    END IF;
+
     -- 1. Token principal: single lookup in active_token(), zero per-group PL/pgSQL calls.
     IF NULLIF(current_setting('knowledgebase.token_hash', true), '') IS NOT NULL THEN
         SELECT * INTO v_tok FROM knowledgebase.active_token();
@@ -647,13 +862,8 @@ BEGIN
               OR (p_allowed_categories IS NULL AND (NOT p_exclude_system OR d.top_level_category IS DISTINCT FROM 'system'))
           )
           AND (
-              p_facet_keys IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM knowledgebase.document_facets df
-                  JOIN knowledgebase.facets f ON f.id = df.facet_id
-                  WHERE df.document_id = d.id AND f.facet_key = ANY(p_facet_keys)
-              )
+              p_facet_filter IS NULL
+              OR knowledgebase.matches_facet_filter(d.id, p_facet_filter)
           )
           AND (
               (v_tok.allowed_categories IS NOT NULL
@@ -688,13 +898,8 @@ BEGIN
               OR (p_allowed_categories IS NULL AND (NOT p_exclude_system OR d.top_level_category IS DISTINCT FROM 'system'))
           )
           AND (
-              p_facet_keys IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM knowledgebase.document_facets df
-                  JOIN knowledgebase.facets f ON f.id = df.facet_id
-                  WHERE df.document_id = d.id AND f.facet_key = ANY(p_facet_keys)
-              )
+              p_facet_filter IS NULL
+              OR knowledgebase.matches_facet_filter(d.id, p_facet_filter)
           );
         RETURN;
     END IF;
@@ -724,13 +929,8 @@ BEGIN
               OR (p_allowed_categories IS NULL AND (NOT p_exclude_system OR d.top_level_category IS DISTINCT FROM 'system'))
           )
           AND (
-              p_facet_keys IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM knowledgebase.document_facets df
-                  JOIN knowledgebase.facets f ON f.id = df.facet_id
-                  WHERE df.document_id = d.id AND f.facet_key = ANY(p_facet_keys)
-              )
+              p_facet_filter IS NULL
+              OR knowledgebase.matches_facet_filter(d.id, p_facet_filter)
           )
     ),
     acl AS MATERIALIZED (

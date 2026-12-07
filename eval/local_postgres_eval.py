@@ -284,31 +284,31 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
             fts_cfg = "russian" if "Russian" in q["category"] else "english"
 
             if mode == "vector":
-                facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
+                facet_clause = f"jsonb_build_object('any', jsonb_build_array('{q['facet'][0]}'))" if q.get("facet") else "NULL::jsonb"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
                 FROM knowledgebase.search_vector(
                     p_kb_token := '{token_val}',
                     p_query_embedding := '{q_vec_lit}'::vector,
                     p_match_count := 10,
-                    p_facet_keys := {facet_clause},
+                    p_facet_filter := {facet_clause},
                     p_ef_search := 80
                 );
                 """
             elif mode == "fts":
-                facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
+                facet_clause = f"jsonb_build_object('any', jsonb_build_array('{q['facet'][0]}'))" if q.get("facet") else "NULL::jsonb"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
                 FROM knowledgebase.search_fts(
                     p_kb_token := '{token_val}',
                     p_query := '{fts_text}',
                     p_match_count := 10,
-                    p_facet_keys := {facet_clause},
+                    p_facet_filter := {facet_clause},
                     p_fts_config := '{fts_cfg}'
                 );
                 """
             else:  # Hybrid RRF
-                facet_clause = f"ARRAY['{q['facet'][0]}']::text[]" if q.get("facet") else "NULL"
+                facet_clause = f"jsonb_build_object('any', jsonb_build_array('{q['facet'][0]}'))" if q.get("facet") else "NULL::jsonb"
                 query_sql = f"""
                 SELECT (metadata ->> 'document_key') as doc_key
                 FROM knowledgebase.search_hybrid(
@@ -318,7 +318,7 @@ def run_local_postgres_eval(output_dir: Path = Path("eval/output")) -> Dict[str,
                     p_match_count := 10,
                     p_candidate_count := 50,
                     p_rrf_k := 60,
-                    p_facet_keys := {facet_clause},
+                    p_facet_filter := {facet_clause},
                     p_fts_config := '{fts_cfg}',
                     p_ef_search := 80
                 );

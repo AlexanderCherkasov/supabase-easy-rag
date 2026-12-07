@@ -17,7 +17,7 @@ A production-ready Hybrid RAG engine built natively on PostgreSQL & Supabase. Co
 - **Embedding-Agnostic & Multi-Dimension:** Use any embedding provider or dimension (`1024d`, `1536d`, `2560d`, …) in one schema with dynamic per-tenant partial `halfvec` HNSW indexes (~50% lower RAM than `vector`).
 - **Parent-Context Expansion:** Retrieve granular chunks for search precision, then hydrate full parent sections or documents in a single sub-millisecond RPC (`expand_context`).
 - **Database-Native Security (Zero `service_role`):** One unified access rule governs both table RLS and search RPCs for Supabase Auth users and scoped read-only `kb_live_` agent tokens. `sb_secret_*` and `service_role` keys are strictly rejected.
-- **Faceted Navigation & Incremental Sync:** Hierarchical facet filtering with tenant-isolated counts, plus parallel SHA-256 incremental Markdown ingestion.
+- **Faceted Navigation & CNF Filtering:** Hierarchical facet trees (`get_facets`) with tenant-isolated dynamic counts, plus CNF boolean filtering (`AND`, `OR`, `NOT`, and soft `prefer` boost) via `FacetFilter`.
 - **Native Supabase Migrations:** Deployed directly with `supabase db push` (or exported via `easy-rag init-sql`).
 
 ---
@@ -110,21 +110,26 @@ for item in results:
 
 ## Python SDK & CLI
 
-### Headless Agents & Async Client
+### Headless Agents, Async Client & Facet Filters
 
 ```python
-from supabase_easy_rag import AsyncEasyRagClient, EasyRagClient
+from supabase_easy_rag import AsyncEasyRagClient, EasyRagClient, FacetFilter as F
 
 # Scoped read-only agent token (no user JWT required)
 agent = EasyRagClient(kb_token="kb_live_...")
-results = agent.search_hybrid("onboarding checklist", match_count=5, facet_keys=["guides"])
+
+# CNF facet filters: operators (&, |, ~), by_axis(), dict, or list shorthand
+flt = (F("age:3_5") & (F("lang:ru") | F("lang:en")) & ~F("status:draft")).prefer("lang:ru")
+# Equivalent: F.by_axis(age="3_5", lang=["ru", "en"], exclude=["status:draft"], prefer=["lang:ru"])
+results = agent.search_hybrid("bedtime routine", match_count=5, facet_filter=flt)
 
 # Async search, facets, and token management
 async_client = AsyncEasyRagClient(user_jwt="eyJhbGci...")
 results = await async_client.search_hybrid("election timeouts", match_count=5)
+facets = await async_client.get_facets(facet_type="topic", facet_filter=flt)
 ```
 
-`search_hybrid`, `search_vector`, and `search_fts` share the same `SearchOptions`: `kb_token`, `match_count`, `facet_keys`, `candidate_count`, `rrf_k`, `vector_weight`, `text_weight`, `fts_config`, `min_vector_similarity`, `ef_search`, `tenant_id`, `scope_id`, `include_global`, `allowed_categories`, `model_name`, `expand_context`.
+`search_hybrid`, `search_vector`, and `search_fts` share the same `SearchOptions`: `kb_token`, `match_count`, `facet_filter`, `candidate_count`, `rrf_k`, `vector_weight`, `text_weight`, `fts_config`, `min_vector_similarity`, `ef_search`, `tenant_id`, `scope_id`, `include_global`, `allowed_categories`, `model_name`, `expand_context`.
 
 ### Dynamic Vector Dimensions & Partial Indexes
 
@@ -142,7 +147,7 @@ SELECT knowledgebase.drop_vector_index(768);
 easy-rag init-sql --output ./supabase/migrations
 easy-rag sync ./docs --user-jwt "<USER_JWT>"
 easy-rag query "erasure coding" --user-jwt "<USER_JWT>" --mode hybrid --count 5
-easy-rag query "erasure coding" --kb-token "kb_live_..." --mode hybrid --count 5
+easy-rag query "erasure coding" --kb-token "kb_live_..." --mode hybrid --count 5 --facet-all age:3_5 --facet-any lang:ru,lang:en --facet-none status:draft --facet-prefer lang:ru
 easy-rag create-token "Partner agent" --user-jwt "<KB_ADMIN_JWT>" --tenant-id <UUID> --allowed-category guides
 easy-rag list-tokens --user-jwt "<KB_ADMIN_JWT>"
 easy-rag revoke-token "Partner agent" --user-jwt "<KB_ADMIN_JWT>"

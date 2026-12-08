@@ -58,7 +58,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      - name: Run Test Suite (Unit + Access Model Matrix + Dynamic Dimensions + Live Ablations)
+      - name: Run Test Suite (Unit + Access Model Matrix + Dynamic Dimensions + Live Retrieval + Atomic Sync)
         env:
           CI: "true"
           POSTGRES_URL: "postgresql://postgres:postgres@localhost:5432/postgres"
@@ -70,7 +70,3 @@ jobs:
           EMBEDDING_API_KEY: "sk-dummy-key"
         run: |
           pytest tests/ -v
-
-      - name: Run Retrieval Ablation Study (Vector vs FTS vs Hybrid RRF)
-        run: |
-          python eval/ablation_study.py

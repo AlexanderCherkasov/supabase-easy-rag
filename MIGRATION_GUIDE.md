@@ -26,6 +26,24 @@ If your Supabase database (`https://your-project.supabase.co`) does not yet have
    ```
    Should return `[]` without `PGRST106` errors.
 
+## Upgrading to 0.9.4
+
+Re-apply `supabase/migrations/20261205000002_knowledgebase_functions.sql` (idempotent): it adds the
+`knowledgebase.sync_document` RPC that `sync_directory` now uses to write each document atomically.
+The client of 0.9.4 requires it.
+
+The first `sync_directory` after the upgrade re-indexes every document once, because
+`documents.checksum` now stores an ingestion fingerprint (text + embedding model + chunk settings +
+chunker version) instead of the bare text hash. That pass also repairs chunks written by earlier
+versions, which attached all chunks of a document to its first section.
+
+Behaviour changes:
+- Chunks no longer span sections; text before the first H2 and the metadata block get no section.
+- `EasyRagClient(user_jwt=None)` / `for_token()` now send no user JWT even when `SUPABASE_USER_JWT`
+  is set; omit `user_jwt` to use the configured one.
+- `AsyncEasyRagClient` computes query embeddings in a worker thread (one dedicated thread for
+  providers with `supports_multithreading = False`, such as MLX).
+
 ## 0.9.0 Architecture & Contract
 
 Apply the two core migrations in `supabase/migrations/` via `supabase db push` (both files are idempotent).
@@ -41,6 +59,7 @@ Apply the two core migrations in `supabase/migrations/` via `supabase db push` (
 | Context expansion | `expand_context(p_document_ids, p_kb_token)` | `anon` (with token), `authenticated` |
 | Scoped token admin | `create_access_token`, `list_access_tokens`, `revoke_access_token` | `authenticated` (`is_kb_admin`) |
 | Vector index list | `list_vector_indexes(p_tenant_id)` | `authenticated` |
+| Document ingestion | `sync_document(p_document, p_sections, p_chunks, p_facets)` (SECURITY INVOKER, one transaction) | `authenticated` (table RLS applies) |
 | Vector index DDL | `ensure_vector_index`, `drop_vector_index` | DBA only (`postgres` / `supabase_admin`) |
 
 ### Access Rules (Zero `service_role`)

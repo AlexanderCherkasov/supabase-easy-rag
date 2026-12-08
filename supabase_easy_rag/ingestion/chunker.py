@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+# Bump whenever chunk boundaries or section attribution change: it is part of the
+# ingestion fingerprint, so the next sync re-indexes documents chunked the old way.
+CHUNKER_VERSION = "2-sections"
 
 
 @dataclass(frozen=True)
@@ -95,5 +99,23 @@ def chunk_document(
     chunk_overlap: int = 100,
     enable_chunking: bool = True,
 ) -> list[Chunk]:
-    section_id = getattr(sections[0], "id", None) if sections else None
-    return chunk_text(content, chunk_size, chunk_overlap, section_id=section_id, enable_chunking=enable_chunking)
+    """Chunk a document section by section so every chunk carries its own section_id.
+
+    Chunks never span two sections. Text before the first section heading (title,
+    intro, metadata block) gets section_id None. A section whose block holds only its
+    heading (e.g. a parent immediately followed by a subsection) yields no chunk; the
+    heading still lives in the section tree. With enable_chunking=False the whole
+    document is stored as one chunk without a section.
+    """
+    if not enable_chunking:
+        return chunk_text(content, chunk_size, chunk_overlap, section_id=None, enable_chunking=False)
+
+    from supabase_easy_rag.ingestion.parser import split_section_blocks
+
+    chunks: list[Chunk] = []
+    for section_id, block in split_section_blocks(content, sections):
+        if section_id is not None and len(block.strip().splitlines()) == 1:
+            continue
+        for piece in chunk_text(block, chunk_size, chunk_overlap, section_id=section_id):
+            chunks.append(replace(piece, chunk_index=len(chunks)))
+    return chunks

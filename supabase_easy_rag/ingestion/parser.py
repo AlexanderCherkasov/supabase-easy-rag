@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import uuid
 from pathlib import Path
@@ -71,17 +72,24 @@ def extract_metadata_block(markdown: str) -> dict[str, Any]:
     return metadata
 
 
+def _iter_section_headings(lines: list[str]):
+    """Yield (line_index, level, heading) for every H2-H6 heading, metadata included."""
+    for index, line in enumerate(lines):
+        match = _SECTION_HEADING_RE.match(line.strip())
+        if match:
+            yield index, len(match.group(1)), match.group(2).strip()
+
+
+def _is_metadata_heading(heading: str) -> bool:
+    return heading.lower() == "metadata"
+
+
 def extract_sections(markdown: str) -> list[SectionDefinition]:
     sections: list[SectionDefinition] = []
     parent_stack: dict[int, str] = {}
 
-    for line in markdown.splitlines():
-        match = _SECTION_HEADING_RE.match(line.strip())
-        if not match:
-            continue
-        heading_level = len(match.group(1))
-        heading = match.group(2).strip()
-        if heading.lower() == "metadata":
+    for _, heading_level, heading in _iter_section_headings(markdown.splitlines()):
+        if _is_metadata_heading(heading):
             continue
         section_id = str(uuid.uuid4())
         parent_section_id = None
@@ -105,6 +113,36 @@ def extract_sections(markdown: str) -> list[SectionDefinition]:
         )
 
     return sections
+
+
+def split_section_blocks(
+    markdown: str, sections: list[SectionDefinition]
+) -> list[tuple[str | None, str]]:
+    """Split a document into (section_id, text) blocks in document order.
+
+    Each block runs from a section heading (inclusive) to the next H2-H6 heading.
+    Text before the first section and the metadata block belong to no section
+    (section_id None). `sections` must come from extract_sections() on the same text.
+    """
+    lines = markdown.splitlines()
+    remaining = iter(sections)
+    boundaries: list[tuple[int, str | None]] = [(0, None)]
+    for line_index, _, heading in _iter_section_headings(lines):
+        if _is_metadata_heading(heading):
+            boundaries.append((line_index, None))
+            continue
+        section = next(remaining, None)
+        if section is None or section.heading != heading:
+            raise ValueError("sections do not match the document headings")
+        boundaries.append((line_index, section.id))
+    boundaries.append((len(lines), None))
+
+    blocks: list[tuple[str | None, str]] = []
+    for (start, section_id), (end, _) in itertools.pairwise(boundaries):
+        text = "\n".join(lines[start:end])
+        if text.strip():
+            blocks.append((section_id, text))
+    return blocks
 
 
 def parse_markdown_document(

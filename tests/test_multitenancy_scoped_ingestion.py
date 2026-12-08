@@ -133,10 +133,19 @@ class TestMultitenancyScopedIngestion(unittest.TestCase):
         # Verify existing doc query was scoped to tenant_id and scope_id
         in_query.eq.assert_called_with("tenant_id", self.tenant_id)
         eq_tenant.eq.assert_called_with("scope_id", self.scope_id)
-        # Verify orphan chunk cleanup for doc_a used doc_a's chunk count (1), NOT doc_b's chunk count (>1)
-        mock_table.delete.return_value.eq.assert_called_with("document_id", "doc-a-id")
-        mock_table.delete.return_value.eq.return_value.gte.assert_called_with("chunk_index", 1)
-
+        # Every changed document is written by exactly one atomic sync_document RPC,
+        # never by separate table writes that could leave a half-updated document.
+        rpc = mock_postgrest.schema.return_value.rpc
+        self.assertEqual([c[0][0] for c in rpc.call_args_list], ["sync_document", "sync_document"])
+        mock_table.update.assert_called_once()  # only the ingestion_runs status update
+        mock_table.delete.assert_not_called()
+        mock_table.upsert.assert_not_called()
+        by_key = {c[0][1]["p_document"]["document_key"]: c[0][1] for c in rpc.call_args_list}
+        self.assertEqual(len(by_key["doc_a"]["p_chunks"]), 1)
+        self.assertGreater(len(by_key["doc_b"]["p_chunks"]), 1)
+        self.assertEqual(by_key["doc_a"]["p_document"]["tenant_id"], self.tenant_id)
+        self.assertEqual(by_key["doc_a"]["p_document"]["scope_id"], self.scope_id)
+        self.assertEqual(by_key["doc_a"]["p_document"]["owner_id"], self.user_id)
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,14 @@ class PrincipalResolution(unittest.TestCase):
         with self.assertRaises(EasyRagConfigurationError):
             base.for_token(" ")
 
+    def test_for_token_drops_configured_user_jwt(self):
+        base = EasyRagClient(config=_config(user_jwt=USER_JWT))
+        self.assertEqual(base.user_jwt, USER_JWT)
+        as_token = base.for_token("kb_live_b")
+        self.assertIsNone(as_token.user_jwt)
+        self.assertNotIn("Authorization", as_token.headers)
+        self.assertNotIn("Authorization", as_token.postgrest.session.headers)
+
 
 class Payloads(unittest.TestCase):
     def test_hybrid_payload(self):
@@ -253,6 +261,39 @@ class AsyncClient(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["search_hybrid", "expand_context"])
         self.assertEqual(calls[0][1]["p_kb_token"], "kb_live_a")
         self.assertEqual(result.expanded_text, "full")
+
+    def test_async_embedding_runs_off_the_event_loop_thread(self):
+        import threading
+
+        seen: list[threading.Thread] = []
+
+        class ThreadRecorder(Provider):
+            def embed_texts(self, texts):
+                seen.append(threading.current_thread())
+                return super().embed_texts(texts)
+
+        class SerialProvider(ThreadRecorder):
+            supports_multithreading = False
+
+        for provider in (ThreadRecorder(), SerialProvider()):
+            client = AsyncEasyRagClient(config=_config(), embedding_provider=provider, kb_token="kb_live_a")
+
+            async def rpc(fn: str, params: dict[str, Any]) -> Any:
+                return []
+
+            client.rpc = rpc  # type: ignore[method-assign]
+
+            async def run() -> threading.Thread:
+                await client.search_vector("q")
+                await client.search_vector("q2")
+                return threading.current_thread()
+
+            loop_thread = asyncio.run(run())
+            self.assertTrue(seen)
+            self.assertTrue(all(t is not loop_thread for t in seen))
+            if not provider.supports_multithreading:
+                self.assertEqual(len({t.ident for t in seen[-2:]}), 1)
+            seen.clear()
 
 
 if __name__ == "__main__":

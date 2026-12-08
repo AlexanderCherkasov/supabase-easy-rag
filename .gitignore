@@ -53,10 +53,12 @@ supabase/.branches/
 
 # Local eval reports (generated) — keep official benchmark reports
 eval/output/*
-!eval/output/BENCHMARK_REPORT.md
-!eval/output/benchmark_report.json
 !eval/output/STRICT_BENCHMARK_REPORT.md
 !eval/output/strict_benchmark_report.json
+!eval/output/STRICT_BENCHMARK_REPORT_bge_m3.md
+!eval/output/strict_benchmark_report_bge_m3.json
+!eval/output/STRICT_BENCHMARK_REPORT_qwen3_4b.md
+!eval/output/strict_benchmark_report_qwen3_4b.json
 !eval/output/.gitkeep
 eval/report*.json
 eval/*.log

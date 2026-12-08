@@ -1226,6 +1226,114 @@ $$;
 
 
 -- ============================================================================
+-- Ingestion API: one document = one transaction.
+-- ============================================================================
+-- Replaces a document's content atomically: the document row (with its ingestion
+-- fingerprint), its section tree, its chunks and its facet links are written in one
+-- transaction, so a failure leaves the previous version intact and the next sync
+-- retries the document instead of skipping it on a fingerprint that was saved early.
+--
+-- SECURITY INVOKER: every write goes through the caller's RLS policies, exactly as
+-- direct table writes would.
+--
+-- p_document: {document_key, title, top_level_category, metadata, checksum,
+--              tenant_id?, scope_id?, owner_id?}
+--   owner_id key absent  -> new rows get auth.uid(), existing rows keep their owner;
+--   owner_id key = null  -> public document.
+-- p_sections: [{id, parent_section_id, heading, level, sort_order, metadata}]
+--   ids are client-generated UUIDs; parents must reference ids in the same array.
+-- p_chunks:   [{section_id, chunk_index, content, metadata, token_count, char_count, embedding}]
+-- p_facets:   [{facet_type, facet_key, label, sort_order, metadata}]
+CREATE OR REPLACE FUNCTION knowledgebase.sync_document(
+    p_document JSONB,
+    p_sections JSONB DEFAULT '[]'::jsonb,
+    p_chunks JSONB DEFAULT '[]'::jsonb,
+    p_facets JSONB DEFAULT '[]'::jsonb
+)
+RETURNS UUID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+DECLARE
+    v_doc_id UUID;
+    v_has_owner BOOLEAN := p_document ? 'owner_id';
+    v_owner UUID := NULLIF(p_document ->> 'owner_id', '')::uuid;
+BEGIN
+    IF COALESCE(p_document ->> 'document_key', '') = '' THEN
+        RAISE EXCEPTION 'sync_document: document_key is required' USING ERRCODE = '22023';
+    END IF;
+
+    INSERT INTO knowledgebase.documents AS d
+        (document_key, title, top_level_category, owner_id, tenant_id, scope_id, metadata, checksum)
+    VALUES (
+        p_document ->> 'document_key',
+        p_document ->> 'title',
+        p_document ->> 'top_level_category',
+        CASE WHEN v_has_owner THEN v_owner ELSE auth.uid() END,
+        NULLIF(p_document ->> 'tenant_id', '')::uuid,
+        NULLIF(p_document ->> 'scope_id', '')::uuid,
+        COALESCE(p_document -> 'metadata', '{}'::jsonb),
+        p_document ->> 'checksum'
+    )
+    ON CONFLICT (document_key) DO UPDATE SET
+        title = EXCLUDED.title,
+        top_level_category = EXCLUDED.top_level_category,
+        owner_id = CASE WHEN v_has_owner THEN EXCLUDED.owner_id ELSE d.owner_id END,
+        tenant_id = CASE WHEN p_document ? 'tenant_id' THEN EXCLUDED.tenant_id ELSE d.tenant_id END,
+        scope_id = CASE WHEN p_document ? 'scope_id' THEN EXCLUDED.scope_id ELSE d.scope_id END,
+        metadata = EXCLUDED.metadata,
+        checksum = EXCLUDED.checksum
+    RETURNING d.id INTO v_doc_id;
+
+    -- Full replacement: chunks first (they reference sections), then the section tree.
+    DELETE FROM knowledgebase.chunks WHERE document_id = v_doc_id;
+    DELETE FROM knowledgebase.document_sections WHERE document_id = v_doc_id;
+    DELETE FROM knowledgebase.document_facets WHERE document_id = v_doc_id;
+
+    -- One statement: self-referencing parent FKs are checked at statement end.
+    INSERT INTO knowledgebase.document_sections
+        (id, document_id, parent_section_id, heading, level, sort_order, metadata)
+    SELECT s.id, v_doc_id, s.parent_section_id, s.heading, s.level, s.sort_order,
+           COALESCE(s.metadata, '{}'::jsonb)
+    FROM jsonb_to_recordset(COALESCE(p_sections, '[]'::jsonb)) AS s(
+        id UUID, parent_section_id UUID, heading TEXT, level INT, sort_order INT, metadata JSONB
+    );
+
+    INSERT INTO knowledgebase.chunks
+        (document_id, section_id, chunk_index, content, metadata, token_count, char_count, embedding)
+    SELECT v_doc_id, c.section_id, c.chunk_index, c.content, COALESCE(c.metadata, '{}'::jsonb),
+           c.token_count, c.char_count, (c.embedding)::text::vector
+    FROM jsonb_to_recordset(COALESCE(p_chunks, '[]'::jsonb)) AS c(
+        section_id UUID, chunk_index INT, content TEXT, metadata JSONB,
+        token_count INT, char_count INT, embedding JSONB
+    );
+
+    IF jsonb_array_length(COALESCE(p_facets, '[]'::jsonb)) > 0 THEN
+        WITH upserted AS (
+            INSERT INTO knowledgebase.facets AS f (facet_type, facet_key, label, sort_order, metadata)
+            SELECT x.facet_type, x.facet_key, x.label, COALESCE(x.sort_order, 0), COALESCE(x.metadata, '{}'::jsonb)
+            FROM jsonb_to_recordset(p_facets) AS x(
+                facet_type TEXT, facet_key TEXT, label TEXT, sort_order INT, metadata JSONB
+            )
+            ON CONFLICT (facet_key) DO UPDATE SET
+                facet_type = EXCLUDED.facet_type,
+                label = EXCLUDED.label,
+                sort_order = EXCLUDED.sort_order,
+                metadata = EXCLUDED.metadata
+            RETURNING f.id
+        )
+        INSERT INTO knowledgebase.document_facets (document_id, facet_id)
+        SELECT v_doc_id, upserted.id FROM upserted
+        ON CONFLICT (document_id, facet_id) DO NOTHING;
+    END IF;
+
+    RETURN v_doc_id;
+END;
+$$;
+
+
+-- ============================================================================
 -- Grants: deny by default, then the public surface.
 -- ============================================================================
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA knowledgebase FROM PUBLIC, anon, authenticated;
@@ -1260,6 +1368,9 @@ GRANT EXECUTE ON FUNCTION knowledgebase.can_read_document(UUID) TO authenticated
 GRANT EXECUTE ON FUNCTION knowledgebase.can_write_document(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.can_manage_facets() TO authenticated;
 GRANT EXECUTE ON FUNCTION knowledgebase.list_vector_indexes(UUID) TO authenticated;
+
+-- Ingestion (SECURITY INVOKER: the caller's RLS policies apply to every write).
+GRANT EXECUTE ON FUNCTION knowledgebase.sync_document(JSONB, JSONB, JSONB, JSONB) TO authenticated;
 
 -- KB-admin token management (checked inside).
 GRANT EXECUTE ON FUNCTION knowledgebase.create_access_token(TEXT, UUID, UUID, BOOLEAN, TEXT[], TIMESTAMPTZ, BOOLEAN, JSONB) TO authenticated;

@@ -16,11 +16,15 @@ Both principals use the same five RPCs (``search_hybrid``, ``search_vector``, ``
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
+import threading
 import uuid
+import weakref
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, Self, TypedDict, Unpack
@@ -29,7 +33,11 @@ from postgrest._async.client import AsyncPostgrestClient  # type: ignore[reportP
 from postgrest._sync.client import SyncPostgrestClient  # type: ignore[reportPrivateImportUsage]
 
 from supabase_easy_rag.config import EasyRagConfig
-from supabase_easy_rag.core.exceptions import EasyRagAccessError, EasyRagConfigurationError, EasyRagError
+from supabase_easy_rag.core.exceptions import (
+    EasyRagAccessError,
+    EasyRagConfigurationError,
+    EasyRagError,
+)
 from supabase_easy_rag.core.filters import FacetFilterInput, normalize_facet_filter
 from supabase_easy_rag.core.models import SearchResult
 from supabase_easy_rag.providers.base import BaseEmbeddingProvider
@@ -167,7 +175,7 @@ class _ClientCore:
         supabase_key: str | None = None,
         embedding_provider: BaseEmbeddingProvider | None = None,
         config: EasyRagConfig | None = None,
-        user_jwt: str | None = None,
+        user_jwt: str | None = _UNSET,
         kb_token: str | None = _UNSET,
         tenant_id: str | None = _UNSET,
         scope_id: str | None = _UNSET,
@@ -178,7 +186,8 @@ class _ClientCore:
         self.key = supabase_key or self.config.supabase_anon_key
         if not self.url or not self.key:
             raise EasyRagConfigurationError("SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required")
-        self.user_jwt = user_jwt if user_jwt is not None else self.config.user_jwt
+        # Omitted -> the configured JWT; an explicit None means "no user JWT" (for_token).
+        self.user_jwt = self.config.user_jwt if user_jwt is _UNSET else (user_jwt or None)
         # The configured token is a fallback principal only when no user JWT is given.
         if kb_token is _UNSET:
             kb_token = None if self.user_jwt else (self.config.knowledgebase_access_token or None)
@@ -382,6 +391,25 @@ class EasyRagClient(_ClientCore):
 
 # --------------------------------------------------------------------------- async
 
+# Providers that are not thread-safe (e.g. MLX, whose streams are bound to one thread) get
+# one dedicated worker thread each, so their calls stay serialized on a single thread.
+_SERIAL_EMBED_EXECUTORS: weakref.WeakKeyDictionary[BaseEmbeddingProvider, ThreadPoolExecutor] = (
+    weakref.WeakKeyDictionary()
+)
+_SERIAL_EMBED_LOCK = threading.Lock()
+
+
+def _embed_executor(provider: BaseEmbeddingProvider | None) -> ThreadPoolExecutor | None:
+    if provider is None or getattr(provider, "supports_multithreading", True):
+        return None  # the event loop's default executor
+    with _SERIAL_EMBED_LOCK:
+        executor = _SERIAL_EMBED_EXECUTORS.get(provider)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="easy-rag-embed")
+            _SERIAL_EMBED_EXECUTORS[provider] = executor
+        return executor
+
+
 
 class AsyncEasyRagClient(_ClientCore):
     """Asynchronous client (search, facets, tokens)."""
@@ -399,7 +427,15 @@ class AsyncEasyRagClient(_ClientCore):
             raise _wrap_error(fn, exc) from exc
 
     async def _search(self, kind: SearchKind, query: str, opts: SearchOptions) -> list[SearchResult]:
-        results = _parse_results(await self.rpc(*self._search_call(kind, query, opts)))
+        if kind == "fts":
+            call = self._search_call(kind, query, opts)
+        else:
+            # Query embedding is synchronous (HTTP client or local model): keep it off the event loop.
+            loop = asyncio.get_running_loop()
+            call = await loop.run_in_executor(
+                _embed_executor(self.provider), self._search_call, kind, query, opts
+            )
+        results = _parse_results(await self.rpc(*call))
         expand = self._expand_call(results, opts)
         return _apply_expansion(results, await self.rpc(*expand), opts["expand_context"]) if expand else results  # type: ignore[typeddict-item]
 

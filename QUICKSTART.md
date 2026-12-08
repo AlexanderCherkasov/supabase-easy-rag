@@ -76,7 +76,7 @@ In markdown you can also set owner via metadata block:
 - **Owner ID**: a0eebc99-...
 ```
 
-`supabase-easy-rag` will parse all H2-H6 section headings, calculate SHA-256 checksums, store sections hierarchy, and upsert vectors.
+`supabase-easy-rag` parses H2–H6 section headings into a section tree, chunks each section separately, and writes every changed document (sections, chunks, embeddings, facets) in one transaction. A document is re-indexed when its text or the ingestion settings (embedding model, chunk size/overlap, chunking mode) change; pass `force=True` to re-index everything.
 
 ---
 

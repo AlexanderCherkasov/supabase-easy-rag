@@ -97,14 +97,13 @@ class TestDynamicVectorDimensionsUnit(unittest.TestCase):
 
             syncer.sync_directory(source_root=Path("/fake/docs"))
 
-            chunk_payloads = None
-            for call in mock_table.upsert.call_args_list:
-                args = call[0]
-                if isinstance(args[0], list) and len(args[0]) > 0 and "embedding" in args[0][0]:
-                    chunk_payloads = args[0]
-                    break
+            rpc = mock_postgrest.schema.return_value.rpc
+            rpc.assert_called_once()
+            fn, params = rpc.call_args[0]
+            self.assertEqual(fn, "sync_document")
+            chunk_payloads = params["p_chunks"]
 
-            self.assertIsNotNone(chunk_payloads)
+            self.assertTrue(chunk_payloads)
             self.assertEqual(chunk_payloads[0]["metadata"]["model"], "Qwen/Qwen3-Embedding-0.6B")
 
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -13,6 +15,7 @@ from postgrest._sync.client import (
 from supabase_easy_rag.config import EasyRagConfig
 from supabase_easy_rag.core.exceptions import EasyRagIngestionError
 from supabase_easy_rag.core.models import ParsedDocument
+from supabase_easy_rag.ingestion.chunker import CHUNKER_VERSION, Chunk, chunk_document
 from supabase_easy_rag.ingestion.parser import parse_markdown_document
 from supabase_easy_rag.providers.base import BaseEmbeddingProvider
 
@@ -36,6 +39,21 @@ def _is_transient_error(exc: Exception) -> bool:
             "timed out",
         )
     )
+
+
+def _provider_model(provider: BaseEmbeddingProvider) -> str | None:
+    model = getattr(provider, "model_name", None) or getattr(provider, "model", None)
+    return str(model) if model else None
+
+
+def ingestion_fingerprint(content_checksum: str, config: dict[str, Any]) -> str:
+    """SHA-256 over the document text checksum and the ingestion configuration.
+
+    Stored in documents.checksum, so changing the embedding model, chunk size,
+    overlap, chunking mode or chunker version re-indexes unchanged documents.
+    """
+    payload = json.dumps({"content": content_checksum, "config": config}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def run_with_retry(operation_name: str, operation: Callable[[], Any]) -> Any:
@@ -163,7 +181,13 @@ class DocumentSyncer:
                     if isinstance(row, dict):
                         existing_map[row["document_key"]] = row
 
-            # 4. Filter only changed or new documents (or all if force=True)
+            # 4. Filter only changed or new documents (or all if force=True).
+            #    The fingerprint covers the text and the ingestion configuration.
+            fingerprint_config = self._fingerprint_config(enable_chunking, chunk_size, chunk_overlap)
+            fingerprints = {
+                doc.document_key: ingestion_fingerprint(doc.checksum, fingerprint_config)
+                for doc in parsed_docs
+            }
             if force:
                 changed_docs = parsed_docs
             else:
@@ -171,7 +195,7 @@ class DocumentSyncer:
                     doc
                     for doc in parsed_docs
                     if doc.document_key not in existing_map
-                    or existing_map[doc.document_key].get("checksum") != doc.checksum
+                    or existing_map[doc.document_key].get("checksum") != fingerprints[doc.document_key]
                 ]
 
             files_changed = len(changed_docs)
@@ -188,7 +212,7 @@ class DocumentSyncer:
                 def _worker_task(batch_docs: list[ParsedDocument]) -> None:
                     self._process_batch(
                         batch_docs,
-                        existing_map,
+                        fingerprints,
                         owner_id=owner_id,
                         visibility=visibility,
                         enable_chunking=enable_chunking,
@@ -206,7 +230,7 @@ class DocumentSyncer:
                 for batch in batches:
                     self._process_batch(
                         batch,
-                        existing_map,
+                        fingerprints,
                         owner_id=owner_id,
                         visibility=visibility,
                         enable_chunking=enable_chunking,
@@ -243,10 +267,27 @@ class DocumentSyncer:
                 ).eq("id", run_id).execute()
             raise EasyRagIngestionError(f"Directory sync failed: {exc}") from exc
 
+    def _fingerprint_config(
+        self,
+        enable_chunking: bool | None = None,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
+    ) -> dict[str, Any]:
+        """Everything besides the text that decides what gets stored for a document."""
+        use_chunking = enable_chunking if enable_chunking is not None else self.enable_chunking
+        return {
+            "chunker_version": CHUNKER_VERSION,
+            "enable_chunking": bool(use_chunking),
+            "chunk_size": chunk_size or self.chunk_size,
+            "chunk_overlap": chunk_overlap or self.chunk_overlap,
+            "embedding_provider": type(self.provider).__name__,
+            "embedding_model": _provider_model(self.provider),
+        }
+
     def _process_batch(
         self,
         docs: Sequence[ParsedDocument],
-        existing_map: dict[str, dict[str, Any]],
+        fingerprints: dict[str, str],
         owner_id: str | None = None,
         visibility: str = "private",
         enable_chunking: bool | None = None,
@@ -258,51 +299,47 @@ class DocumentSyncer:
         if not docs:
             return
 
-        # Chunk each doc (portable, eval-stable)
-        from supabase_easy_rag.ingestion.chunker import chunk_text as _chunk
-
         use_chunking = enable_chunking if enable_chunking is not None else self.enable_chunking
         c_size = chunk_size or self.chunk_size
         c_overlap = chunk_overlap or self.chunk_overlap
 
-        doc_chunks: dict[str, list] = {}
+        doc_chunks: dict[str, list[Chunk]] = {}
         all_texts: list[str] = []
         for doc in docs:
-            chunks = _chunk(
+            chunks = chunk_document(
                 doc.content,
+                doc.sections,
                 chunk_size=c_size,
                 chunk_overlap=c_overlap,
                 enable_chunking=use_chunking,
             )
-            # fallback: if chunking produced 0 or enable_chunking is False, keep doc content (capped safely)
+            # fallback: nothing chunkable -> keep doc content (capped safely) as one sectionless chunk
             if not chunks:
-                from supabase_easy_rag.ingestion.chunker import Chunk as _C
-
-                safe_content = doc.content[:4000] if len(doc.content) > 4000 else doc.content
-                chunks = [_C(content=safe_content, chunk_index=0, char_count=len(safe_content), token_count=min(doc.token_count or 0, 1000))]
+                safe_content = doc.content[:4000]
+                chunks = [Chunk(content=safe_content, chunk_index=0, char_count=len(safe_content), token_count=min(doc.token_count or 0, 1000))]
             doc_chunks[doc.document_key] = chunks
-            all_texts.extend([c.content[:4000] for c in chunks])
+            all_texts.extend(c.content[:4000] for c in chunks)
 
-
+        # Embed before any write: a provider failure leaves the database untouched.
         embeddings = self.provider.embed_texts(all_texts)
-        # map back per doc
+        if len(embeddings) != len(all_texts):
+            raise EasyRagIngestionError(
+                f"Embedding provider returned {len(embeddings)} vectors for {len(all_texts)} chunks"
+            )
+        provider_model = _provider_model(self.provider)
         embed_idx = 0
 
         for doc in docs:
-            # Resolve owner_id per RLS guide: explicit param > document metadata > NULL (public)
-            effective_owner = owner_id or doc.owner_id
-            if effective_owner is None and visibility == "public":
-                effective_owner = None  # public doc, readable by all authenticated
-            # If visibility is private and no owner, rely on DB default auth.uid()
+            # Owner per RLS guide: explicit param > document metadata > public (NULL) or DB default auth.uid().
+            # Key absent -> new rows get auth.uid(), existing rows keep their owner.
             doc_payload: dict[str, Any] = {
                 "document_key": doc.document_key,
                 "title": doc.title,
                 "top_level_category": doc.top_level_category,
                 "metadata": doc.metadata,
-                "checksum": doc.checksum,
+                "checksum": fingerprints[doc.document_key],
             }
-            # Only set owner_id if explicitly provided; otherwise DB default (auth.uid()) applies on insert
-            # On update we preserve existing owner unless override given
+            effective_owner = owner_id or doc.owner_id
             if effective_owner is not None:
                 doc_payload["owner_id"] = effective_owner
             elif visibility == "public":
@@ -311,105 +348,58 @@ class DocumentSyncer:
                 doc_payload["tenant_id"] = tenant_id
             if scope_id is not None:
                 doc_payload["scope_id"] = scope_id
-            chunks = doc_chunks[doc.document_key]
-            if doc.document_key in existing_map:
-                doc_id = existing_map[doc.document_key]["id"]
-                run_with_retry(
-                    "update_document",
-                    lambda: self._table("documents").update(doc_payload).eq("id", doc_id).execute(),
-                )
-                # Clean up any orphaned chunks from previous runs with different chunk sizes
-                run_with_retry(
-                    "clean_orphaned_chunks",
-                    lambda d_id=doc_id, c_len=len(chunks): self._table("chunks").delete().eq("document_id", d_id).gte("chunk_index", c_len).execute(),  # type: ignore[misc]
-                )
-            else:
-                resp = run_with_retry(
-                    "upsert_document",
-                    lambda: self._table("documents").upsert(doc_payload, on_conflict="document_key").execute(),
-                )
-                doc_id = (resp.data or [{}])[0]["id"]
 
-            # Insert Sections (bulk if possible)
-            section_id_map: dict[str, str] = {}  # old temp id -> new db id
-            if doc.sections:
-                sec_payloads = [
-                    {
-                        "document_id": doc_id,
-                        "heading": sec.heading,
-                        "level": sec.level,
-                        "sort_order": sec.sort_order,
-                        "metadata": sec.metadata,
-                    }
-                    for sec in doc.sections
-                ]
-                resp_sec = run_with_retry(
-                    "bulk_upsert_sections",
-                    lambda p=sec_payloads: self._table("document_sections").upsert(p, on_conflict="document_id,sort_order").execute(),  # type: ignore[misc]
-                )
-                for sec, row in zip(doc.sections, resp_sec.data or []):
-                    if isinstance(row, dict) and row.get("id"):
-                        section_id_map[sec.id] = row["id"]
+            sections = [
+                {
+                    "id": sec.id,
+                    "parent_section_id": sec.parent_section_id,
+                    "heading": sec.heading,
+                    "level": sec.level,
+                    "sort_order": sec.sort_order,
+                    "metadata": sec.metadata,
+                }
+                for sec in doc.sections
+            ]
 
-            # Insert Chunks (bulk upsert to guarantee idempotency across parallel threads)
-            first_section_db_id = next(iter(section_id_map.values()), None)
-            chunk_payloads = []
-            for ch in chunks:
-                emb = embeddings[embed_idx]
-                embed_idx += 1
-                chunk_meta = {**doc.metadata, "document_key": doc.document_key}
-                if doc.facet_path:
-                    chunk_meta["facet_path"] = doc.facet_path
-                provider_model = getattr(self.provider, "model_name", None) or getattr(self.provider, "model", None)
-                if provider_model:
-                    chunk_meta["model"] = provider_model
-                chunk_payloads.append(
+            chunk_meta: dict[str, Any] = {**doc.metadata, "document_key": doc.document_key}
+            if doc.facet_path:
+                chunk_meta["facet_path"] = doc.facet_path
+            if provider_model:
+                chunk_meta["model"] = provider_model
+            chunks = []
+            for ch in doc_chunks[doc.document_key]:
+                chunks.append(
                     {
-                        "document_id": doc_id,
-                        "section_id": ch.section_id or first_section_db_id,
+                        "section_id": ch.section_id,
                         "chunk_index": ch.chunk_index,
                         "content": ch.content,
                         "metadata": chunk_meta,
                         "token_count": ch.token_count,
                         "char_count": ch.char_count,
-                        "embedding": list(emb),
+                        "embedding": [float(x) for x in embeddings[embed_idx]],
                     }
                 )
-            if chunk_payloads:
-                run_with_retry(
-                    "bulk_upsert_chunks",
-                    lambda payload=chunk_payloads: self._table("chunks").upsert(payload, on_conflict="document_id,chunk_index").execute(),  # type: ignore[misc]
-                )
+                embed_idx += 1
 
+            facets_by_key: dict[str, dict[str, Any]] = {}
+            for f in doc.facets:
+                facets_by_key[f.facet_key] = {
+                    "facet_type": f.facet_type,
+                    "facet_key": f.facet_key,
+                    "label": f.label,
+                    "sort_order": f.sort_order,
+                    "metadata": f.metadata,
+                }
 
-            # Insert Facets (bulk upsert & link)
-            if doc.facets:
-                facet_payloads = [
-                    {
-                        "facet_type": f.facet_type,
-                        "facet_key": f.facet_key,
-                        "label": f.label,
-                        "sort_order": f.sort_order,
-                        "metadata": f.metadata,
-                    }
-                    for f in doc.facets
-                ]
-                facet_resp = run_with_retry(
-                    "upsert_facets",
-                    lambda payload=facet_payloads: self._table("facets")  # type: ignore[misc]
-                    .upsert(payload, on_conflict="facet_key")
-                    .execute(),
-                )
-                facet_rows = facet_resp.data or []
-                doc_facet_links = [
-                    {"document_id": doc_id, "facet_id": f_row["id"]}
-                    for f_row in facet_rows
-                    if isinstance(f_row, dict) and f_row.get("id")
-                ]
-                if doc_facet_links:
-                    run_with_retry(
-                        "link_doc_facets",
-                        lambda links=doc_facet_links: self._table("document_facets")  # type: ignore[misc]
-                        .upsert(links, on_conflict="document_id,facet_id")
-                        .execute(),
-                    )
+            params = {
+                "p_document": doc_payload,
+                "p_sections": sections,
+                "p_chunks": chunks,
+                "p_facets": list(facets_by_key.values()),
+            }
+            # One transaction per document: the fingerprint is committed together with its
+            # sections, chunks and facets, or not at all. Retrying the whole call is idempotent.
+            run_with_retry(
+                "sync_document",
+                lambda p=params: self.client.schema(self.schema_name).rpc("sync_document", p).execute(),  # type: ignore[misc]
+            )

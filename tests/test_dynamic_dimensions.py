@@ -175,7 +175,7 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
         sql_1536 = f"""
         INSERT INTO knowledgebase.documents (id, document_key, title, top_level_category, owner_id, checksum)
         VALUES ('11111111-1111-1111-1111-111111111111', 'test_openai_1536', 'OpenAI 1536 Doc', 'docs', NULL, 'chk1')
-        ON CONFLICT (document_key) DO NOTHING;
+        ON CONFLICT DO NOTHING;
 
         INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding, metadata)
         VALUES (
@@ -194,7 +194,7 @@ class TestDynamicVectorDimensionsLivePostgres(unittest.TestCase):
         sql_1024 = f"""
         INSERT INTO knowledgebase.documents (id, document_key, title, top_level_category, owner_id, checksum)
         VALUES ('22222222-2222-2222-2222-222222222222', 'test_qwen_1024', 'Qwen 1024 Doc', 'docs', NULL, 'chk2')
-        ON CONFLICT (document_key) DO NOTHING;
+        ON CONFLICT DO NOTHING;
 
         INSERT INTO knowledgebase.chunks (document_id, chunk_index, content, embedding, metadata)
         VALUES (

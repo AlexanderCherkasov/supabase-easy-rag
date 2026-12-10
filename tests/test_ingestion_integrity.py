@@ -97,8 +97,8 @@ class SectionAttribution(unittest.TestCase):
 
 def _sync(syncer: DocumentSyncer, docs: list[ParsedDocument], existing: list[dict] | None = None, **kwargs):
     table = syncer.client.schema.return_value.table.return_value
-    table.insert.return_value.execute.return_value.data = [{"id": "run-1"}]
-    table.select.return_value.in_.return_value.execute.return_value.data = existing or []
+    table.insert.return_value.execute.return_value.data = [{"id": "run-1", "user_id": "me"}]
+    table.select.return_value.in_.return_value.is_.return_value.execute.return_value.data = existing or []
     with patch("pathlib.Path.rglob", return_value=[Path(f"/fake/{d.document_key}.md") for d in docs]), \
          patch("pathlib.Path.is_file", return_value=True), \
          patch("supabase_easy_rag.ingestion.syncer.parse_markdown_document", side_effect=docs):
@@ -137,6 +137,26 @@ class SyncWritePath(unittest.TestCase):
         self.assertEqual(_sync(self._syncer(chunk_size=400), [_parsed()], existing)["files_changed"], 1)
         self.assertEqual(_sync(self._syncer(), [_parsed()], existing, chunk_overlap=10)["files_changed"], 1)
         self.assertEqual(_sync(self._syncer(enable_chunking=False), [_parsed()], existing)["files_changed"], 1)
+
+    def test_change_detection_compares_the_document_of_the_same_space(self):
+        first = self._syncer()
+        _sync(first, [_parsed()])
+        stored = first.client.schema.return_value.rpc.call_args[0][1]["p_document"]["checksum"]
+
+        def changed(owners: dict[str | None, str], **kwargs) -> int:
+            rows = [{"id": str(o), "document_key": "doc", "checksum": c, "owner_id": o} for o, c in owners.items()]
+            return _sync(self._syncer(), [_parsed()], rows, **kwargs)["files_changed"]
+
+        # Someone else's document with the same key and text is not ours.
+        self.assertEqual(changed({"other": stored}), 1)
+        # Own document wins over the global one; the global one counts when there is no own copy.
+        self.assertEqual(changed({None: stored, "me": "old"}), 1)
+        self.assertEqual(changed({None: "old", "me": stored}), 0)
+        self.assertEqual(changed({None: stored}), 0)
+        # An explicit space is compared only with itself.
+        self.assertEqual(changed({"me": stored}, visibility="public"), 1)
+        self.assertEqual(changed({None: stored, "me": "old"}, visibility="public"), 0)
+        self.assertEqual(changed({None: stored}, owner_id="me"), 1)
 
     def test_fingerprint_is_stable_and_content_sensitive(self):
         cfg = {"a": 1}

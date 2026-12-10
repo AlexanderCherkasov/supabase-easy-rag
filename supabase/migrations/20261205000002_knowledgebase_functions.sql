@@ -1238,6 +1238,8 @@ $$;
 --
 -- p_document: {document_key, title, top_level_category, metadata, checksum,
 --              tenant_id?, scope_id?, owner_id?}
+--   document_key is looked up in one space only: the given tenant, or without tenant_id the
+--   owner's personal documents / the global KB. Equal keys elsewhere are other documents.
 --   owner_id key absent  -> new rows get auth.uid(), existing rows keep their owner;
 --   owner_id key = null  -> public document.
 -- p_sections: [{id, parent_section_id, heading, level, sort_order, metadata}]
@@ -1259,9 +1261,25 @@ DECLARE
     v_doc_id UUID;
     v_has_owner BOOLEAN := p_document ? 'owner_id';
     v_owner UUID := NULLIF(p_document ->> 'owner_id', '')::uuid;
+    v_tenant UUID := NULLIF(p_document ->> 'tenant_id', '')::uuid;
 BEGIN
     IF COALESCE(p_document ->> 'document_key', '') = '' THEN
         RAISE EXCEPTION 'sync_document: document_key is required' USING ERRCODE = '22023';
+    END IF;
+
+    IF NOT v_has_owner THEN
+        v_owner := auth.uid();
+        -- Nobody named an owner: a KB admin re-syncing a global document updates it in place
+        -- instead of creating a personal copy.
+        IF v_tenant IS NULL AND v_owner IS NOT NULL AND knowledgebase.is_kb_admin()
+           AND NOT EXISTS (SELECT 1 FROM knowledgebase.documents g
+                           WHERE g.document_key = p_document ->> 'document_key'
+                             AND g.tenant_id IS NULL AND g.owner_id = v_owner)
+           AND EXISTS (SELECT 1 FROM knowledgebase.documents g
+                       WHERE g.document_key = p_document ->> 'document_key'
+                         AND g.tenant_id IS NULL AND g.owner_id IS NULL) THEN
+            v_owner := NULL;
+        END IF;
     END IF;
 
     INSERT INTO knowledgebase.documents AS d
@@ -1270,17 +1288,16 @@ BEGIN
         p_document ->> 'document_key',
         p_document ->> 'title',
         p_document ->> 'top_level_category',
-        CASE WHEN v_has_owner THEN v_owner ELSE auth.uid() END,
-        NULLIF(p_document ->> 'tenant_id', '')::uuid,
+        v_owner,
+        v_tenant,
         NULLIF(p_document ->> 'scope_id', '')::uuid,
         COALESCE(p_document -> 'metadata', '{}'::jsonb),
         p_document ->> 'checksum'
     )
-    ON CONFLICT (document_key) DO UPDATE SET
+    ON CONFLICT (document_key, tenant_id, (CASE WHEN tenant_id IS NULL THEN owner_id END)) DO UPDATE SET
         title = EXCLUDED.title,
         top_level_category = EXCLUDED.top_level_category,
         owner_id = CASE WHEN v_has_owner THEN EXCLUDED.owner_id ELSE d.owner_id END,
-        tenant_id = CASE WHEN p_document ? 'tenant_id' THEN EXCLUDED.tenant_id ELSE d.tenant_id END,
         scope_id = CASE WHEN p_document ? 'scope_id' THEN EXCLUDED.scope_id ELSE d.scope_id END,
         metadata = EXCLUDED.metadata,
         checksum = EXCLUDED.checksum

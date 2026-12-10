@@ -354,6 +354,64 @@ class AccessModelLive(unittest.TestCase):
         finally:
             ok("DELETE FROM knowledgebase.facets WHERE facet_key IN ('acl-facet', 'acl-t2-only')")
 
+    # ---------------------------------------------------------------- document_key spaces
+
+    def test_document_key_is_unique_per_tenant_and_per_owner(self):
+        both = "c0000000-0000-0000-0000-000000000008"  # read + ingest in T1 and T2
+        leaver = "c0000000-0000-0000-0000-000000000009"
+        ok(f"INSERT INTO auth.users (id) VALUES ('{both}'), ('{leaver}')")
+        ok(f"INSERT INTO api.test_grants SELECT '{both}', t::uuid, p, NULL "
+           f"FROM unnest(ARRAY['{T1}','{T2}']) t, unnest(ARRAY['knowledgebase.read','knowledgebase.ingest']) p")
+        ok(f"INSERT INTO api.test_grants VALUES ('{INGESTER}', '{T1}', 'knowledgebase.read', NULL)")
+
+        def sync(user: str, title: str, claims: dict | None = None, **doc) -> subprocess.CompletedProcess[str]:
+            payload = json.dumps({"document_key": "acl-same", "title": title, "checksum": title,
+                                  "top_level_category": "articles", **doc})
+            chunks = json.dumps([{"chunk_index": 0, "content": title}])
+            return as_principal(
+                f"SELECT knowledgebase.sync_document('{payload}', '[]', '{chunks}') \\g /dev/null\nCOMMIT; BEGIN",
+                user=user, claims=claims)
+
+        def state() -> str:
+            return ok("SELECT string_agg(concat_ws('/', CASE d.tenant_id WHEN "
+                      f"'{T1}' THEN 'T1' WHEN '{T2}' THEN 'T2' ELSE COALESCE('u' || right(d.owner_id::text, 1), 'global') END, "
+                      "d.title, c.content), ',' ORDER BY d.title) FROM knowledgebase.documents d "
+                      "JOIN knowledgebase.chunks c ON c.document_id = d.id WHERE d.document_key = 'acl-same'")
+
+        admin = {"app_metadata": {"is_kb_admin": True}}
+        try:
+            for res in (
+                sync(INGESTER, "a", tenant_id=T1),
+                sync(both, "b", tenant_id=T2),  # used to take the T1 document over
+                sync(PARENT, "c"),
+                sync(STAFF, "d"),
+                sync(ADMIN, "e", admin, owner_id=None),
+            ):
+                self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(state(), "T1/a/a,T2/b/b,u4/c/c,u2/d/d,global/e/e")
+
+            # Re-syncing updates in place, whoever of the tenant's ingesters does it. An admin who
+            # names no owner updates the global document.
+            for res in (sync(both, "a2", tenant_id=T1), sync(PARENT, "c2"), sync(ADMIN, "e2", admin)):
+                self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(state(), "T1/a2/a2,T2/b/b,u4/c2/c2,u2/d/d,global/e2/e2")
+
+            # No ingest permission in T2: refused, and the T2 document is untouched.
+            self.assertIn("row-level security", sync(INGESTER, "x", tenant_id=T2).stderr)
+            self.assertIn("T2/b/b", state())
+
+            # Deleting a user must not fail on the global document with the same key.
+            self.assertEqual(sync(leaver, "f").returncode, 0)
+            ok(f"DELETE FROM auth.users WHERE id = '{leaver}'")
+            self.assertEqual(ok("SELECT document_key LIKE 'orphaned/%/acl-same' FROM knowledgebase.documents "
+                                "WHERE title = 'f'"), "t")
+            self.assertIn("global/e2/e2", state())
+        finally:
+            ok("DELETE FROM knowledgebase.documents WHERE document_key LIKE '%acl-same'")
+            ok(f"DELETE FROM api.test_grants WHERE user_id = '{both}' "
+               f"OR (user_id = '{INGESTER}' AND permission = 'knowledgebase.read')")
+            ok(f"DELETE FROM auth.users WHERE id IN ('{both}', '{leaver}')")
+
     # ---------------------------------------------------------------- writes
 
     def insert(self, user: str, tenant: str | None, owner: str = "DEFAULT", claims: dict | None = None) -> bool:

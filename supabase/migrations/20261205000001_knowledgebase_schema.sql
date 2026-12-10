@@ -27,9 +27,11 @@ $$ LANGUAGE plpgsql;
 --    tenant_id NULL          -> global knowledge base
 --    tenant_id NULL + owner  -> personal document, readable only by its owner
 --    tenant_id set           -> tenant document, gated by supabase-multitenancy RBAC
+--    document_key is unique within one space, not across the database: a tenant, one
+--    user's personal documents, or the global KB (index documents_key_per_space).
 CREATE TABLE IF NOT EXISTS knowledgebase.documents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    document_key TEXT NOT NULL UNIQUE,
+    document_key TEXT NOT NULL,
     title TEXT NOT NULL,
     top_level_category TEXT,
     owner_id UUID REFERENCES auth.users(id) ON DELETE SET NULL DEFAULT auth.uid(),
@@ -233,7 +235,35 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Deleting a user sets owner_id to NULL, which moves their personal documents into the global
+-- space. Make the key unique there, so that a key already in use cannot block the user deletion.
+CREATE OR REPLACE FUNCTION knowledgebase.documents_orphaned_key_trigger()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = OLD.owner_id) THEN
+        NEW.document_key := 'orphaned/' || OLD.id || '/' || OLD.document_key;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trigger_kb_documents_orphaned_key ON knowledgebase.documents;
+CREATE TRIGGER trigger_kb_documents_orphaned_key
+BEFORE UPDATE OF owner_id ON knowledgebase.documents
+FOR EACH ROW
+WHEN (OLD.tenant_id IS NULL AND OLD.owner_id IS NOT NULL AND NEW.owner_id IS NULL)
+EXECUTE FUNCTION knowledgebase.documents_orphaned_key_trigger();
+
 -- Indexes
+-- Before 0.9.4 document_key was unique across the whole database. The new index is weaker, so it
+-- always builds on existing data. NULLS NOT DISTINCT needs PostgreSQL 15+.
+CREATE UNIQUE INDEX IF NOT EXISTS documents_key_per_space ON knowledgebase.documents
+    (document_key, tenant_id, (CASE WHEN tenant_id IS NULL THEN owner_id END)) NULLS NOT DISTINCT;
+ALTER TABLE knowledgebase.documents DROP CONSTRAINT IF EXISTS documents_document_key_key;
 CREATE INDEX IF NOT EXISTS idx_kb_documents_owner ON knowledgebase.documents(owner_id);
 CREATE INDEX IF NOT EXISTS idx_kb_documents_tenant_scope ON knowledgebase.documents(tenant_id, scope_id);
 CREATE INDEX IF NOT EXISTS idx_kb_ingestion_tenant_user ON knowledgebase.ingestion_runs(tenant_id, user_id);

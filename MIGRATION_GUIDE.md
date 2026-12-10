@@ -28,9 +28,26 @@ If your Supabase database (`https://your-project.supabase.co`) does not yet have
 
 ## Upgrading to 0.9.4
 
-Re-apply `supabase/migrations/20261205000002_knowledgebase_functions.sql` (idempotent): it adds the
-`knowledgebase.sync_document` RPC that `sync_directory` now uses to write each document atomically.
-The client of 0.9.4 requires it.
+Re-apply both files in `supabase/migrations/`, in order (idempotent; PostgreSQL 15+). They add the
+`knowledgebase.sync_document` RPC that `sync_directory` now uses to write each document atomically,
+and make `document_key` unique per tenant. The client of 0.9.4 requires both.
+
+Apply the SQL and upgrade the client together: older clients upsert with
+`on_conflict=document_key`, which fails once the database-wide constraint is gone.
+
+### `document_key` is unique per tenant
+
+- Two tenants can now store the same `document_key`. Before, the second write failed with an RLS
+  error, or took the first tenant's document over if the caller could ingest in both.
+- Without `tenant_id`, the key is unique among one user's personal documents, and separately in the
+  global knowledge base. It is not separate per `scope_id`.
+- Keys with a tenant prefix keep working. If you drop the prefix, the next sync creates new
+  documents; delete the prefixed ones yourself.
+- `sync_document` never moves a document between spaces. To change a document's tenant, or turn a
+  personal document into a public one, sync it there and delete the old one.
+- Your own SQL: replace `ON CONFLICT (document_key)` with a `sync_document` call.
+- When a user is deleted, their personal documents lose their owner, as before, and their keys
+  become `orphaned/<document id>/<old key>`.
 
 The first `sync_directory` after the upgrade re-indexes every document once, because
 `documents.checksum` now stores an ingestion fingerprint (text + embedding model + chunk settings +

@@ -149,7 +149,9 @@ class DocumentSyncer:
             .insert(run_payload)
             .execute(),
         )
-        run_id = (run_response.data or [{}])[0].get("id")
+        run_row = (run_response.data or [{}])[0]
+        run_id = run_row.get("id")
+        caller_id = run_row.get("user_id")  # owner_id, or auth.uid() filled in by the database
 
         files_changed = 0
         try:
@@ -159,19 +161,23 @@ class DocumentSyncer:
             ]
             doc_keys = [doc.document_key for doc in parsed_docs]
 
-            # 3. Check existing document checksums scoped to tenant/scope
-            existing_map: dict[str, dict[str, Any]] = {}
+            # 3. Check existing document checksums scoped to tenant/scope. document_key is unique
+            #    within a tenant, one user's personal documents or the global KB, so outside a
+            #    tenant several visible rows may share a key.
+            rows_by_key: dict[str, list[dict[str, Any]]] = {}
             for start in range(0, len(doc_keys), SELECT_BATCH_SIZE):
                 chunk = doc_keys[start : start + SELECT_BATCH_SIZE]
 
                 def _fetch_existing(keys_batch: list[str] = chunk):
                     query = (
                         self._table("documents")
-                        .select("id,document_key,checksum")
+                        .select("id,document_key,checksum,owner_id")
                         .in_("document_key", keys_batch)
                     )
                     if tenant_id is not None:
                         query = query.eq("tenant_id", tenant_id)
+                    else:
+                        query = query.is_("tenant_id", "null")
                     if scope_id is not None:
                         query = query.eq("scope_id", scope_id)
                     return query.execute()
@@ -179,7 +185,22 @@ class DocumentSyncer:
                 resp = run_with_retry("fetch_existing_docs", _fetch_existing)
                 for row in resp.data or []:
                     if isinstance(row, dict):
-                        existing_map[row["document_key"]] = row
+                        rows_by_key.setdefault(row["document_key"], []).append(row)
+
+            existing_map: dict[str, dict[str, Any]] = {}
+            for doc in parsed_docs:
+                rows = rows_by_key.get(doc.document_key, [])
+                if tenant_id is None:
+                    owner = owner_id or doc.owner_id
+                    if owner is not None:
+                        owners: tuple[str | None, ...] = (owner,)
+                    elif visibility == "public":
+                        owners = (None,)
+                    else:  # same order as sync_document: the caller's own document, then the global one
+                        owners = (caller_id, None)
+                    rows = [r for o in owners for r in rows if r.get("owner_id") == o]
+                if rows:
+                    existing_map[doc.document_key] = rows[0]
 
             # 4. Filter only changed or new documents (or all if force=True).
             #    The fingerprint covers the text and the ingestion configuration.

@@ -495,12 +495,12 @@ BEGIN
         RETURN knowledgebase.has_permission(p_tenant_id, 'knowledgebase.system.read', p_scope_id);
     END IF;
 
-    IF p_owner_id = v_uid THEN
-        RETURN TRUE;
-    END IF;
-
     IF p_tenant_id IS NOT NULL THEN
         RETURN knowledgebase.has_permission(p_tenant_id, 'knowledgebase.read', p_scope_id);
+    END IF;
+
+    IF p_owner_id = v_uid THEN
+        RETURN TRUE;
     END IF;
 
     IF p_owner_id IS NOT NULL THEN
@@ -993,7 +993,16 @@ USING (knowledgebase.can_write_document(document_id))
 WITH CHECK (knowledgebase.can_write_document(document_id));
 
 DROP POLICY IF EXISTS facets_select ON knowledgebase.facets;
-CREATE POLICY facets_select ON knowledgebase.facets FOR SELECT TO authenticated USING (TRUE);
+CREATE POLICY facets_select ON knowledgebase.facets FOR SELECT TO authenticated
+USING (
+    knowledgebase.can_manage_facets()
+    OR EXISTS (
+        SELECT 1
+        FROM knowledgebase.document_facets df
+        WHERE df.facet_id = id
+          AND knowledgebase.can_read_document(df.document_id)
+    )
+);
 DROP POLICY IF EXISTS facets_insert ON knowledgebase.facets;
 CREATE POLICY facets_insert ON knowledgebase.facets FOR INSERT TO authenticated
 WITH CHECK (knowledgebase.can_manage_facets());

@@ -640,7 +640,7 @@ BEGIN
         END IF;
         v_acl_filter := format(
             ' AND NOT (d.tenant_id IS NULL AND d.owner_id IS NOT NULL AND d.owner_id <> %1$L::uuid)'
-            || ' AND ((d.top_level_category IS DISTINCT FROM ''system'' AND d.owner_id = %1$L::uuid)'
+            || ' AND ((d.top_level_category IS DISTINCT FROM ''system'' AND d.tenant_id IS NULL AND d.owner_id = %1$L::uuid)'
             || ' OR knowledgebase.can_read_document_row(d.tenant_id, d.scope_id, d.owner_id, d.top_level_category))',
             v_uid
         );

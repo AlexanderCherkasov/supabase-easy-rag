@@ -26,6 +26,18 @@ If your Supabase database (`https://your-project.supabase.co`) does not yet have
    ```
    Should return `[]` without `PGRST106` errors.
 
+## Upgrading to 0.9.5: facet isolation between tenants
+
+Re-apply both files in `supabase/migrations/` (idempotent). Databases that only ran an earlier copy
+keep the old `facets` policies until you do.
+
+- `facets` rows are readable only through a linked document the caller can read (or by KB admins).
+  Holding `knowledgebase.ingest` in one tenant no longer exposes other tenants' facets.
+- Direct `INSERT` / `UPDATE` on `facets` is for KB admins. Ingestion code calls
+  `ensure_facets(p_facets)`, which returns `facet_key, facet_id` to link in `document_facets`;
+  `sync_document` already does this.
+- Re-ingesting no longer changes the label or metadata of a facet that another tenant's documents use.
+
 ## Upgrading to 0.9.4
 
 Re-apply both files in `supabase/migrations/`, in order (idempotent; PostgreSQL 15+). They add the
@@ -77,6 +89,7 @@ Apply the two core migrations in `supabase/migrations/` via `supabase db push` (
 | Scoped token admin | `create_access_token`, `list_access_tokens`, `revoke_access_token` | `authenticated` (`is_kb_admin`) |
 | Vector index list | `list_vector_indexes(p_tenant_id)` | `authenticated` |
 | Document ingestion | `sync_document(p_document, p_sections, p_chunks, p_facets)` (SECURITY INVOKER, one transaction) | `authenticated` (table RLS applies) |
+| Facet upsert | `ensure_facets(p_facets)` (SECURITY DEFINER, checks `knowledgebase.ingest`) | `authenticated` |
 | Vector index DDL | `ensure_vector_index`, `drop_vector_index` | DBA only (`postgres` / `supabase_admin`) |
 
 ### Access Rules (Zero `service_role`)

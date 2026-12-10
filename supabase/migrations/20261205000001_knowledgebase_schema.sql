@@ -616,7 +616,8 @@ AS $$
     ), FALSE);
 $$;
 
--- The facet taxonomy is shared: KB admins and anyone allowed to ingest somewhere may extend it.
+-- The facet taxonomy is shared: KB admins and anyone allowed to ingest somewhere may extend it,
+-- through knowledgebase.ensure_facets only. This grants no read access to the facets table.
 -- Without supabase-multitenancy every authenticated user may (they can only ingest personal docs).
 CREATE OR REPLACE FUNCTION knowledgebase.can_manage_facets()
 RETURNS BOOLEAN
@@ -1025,7 +1026,7 @@ WITH CHECK (knowledgebase.can_write_document(document_id));
 DROP POLICY IF EXISTS facets_select ON knowledgebase.facets;
 CREATE POLICY facets_select ON knowledgebase.facets FOR SELECT TO authenticated
 USING (
-    knowledgebase.can_manage_facets()
+    knowledgebase.is_kb_admin()
     OR EXISTS (
         SELECT 1
         FROM knowledgebase.document_facets df
@@ -1033,13 +1034,15 @@ USING (
           AND knowledgebase.can_read_document(df.document_id)
     )
 );
+-- Facet rows are shared between tenants, so direct writes are for KB admins; ingestion goes through
+-- knowledgebase.ensure_facets.
 DROP POLICY IF EXISTS facets_insert ON knowledgebase.facets;
 CREATE POLICY facets_insert ON knowledgebase.facets FOR INSERT TO authenticated
-WITH CHECK (knowledgebase.can_manage_facets());
+WITH CHECK (knowledgebase.is_kb_admin());
 DROP POLICY IF EXISTS facets_update ON knowledgebase.facets;
 CREATE POLICY facets_update ON knowledgebase.facets FOR UPDATE TO authenticated
-USING (knowledgebase.can_manage_facets())
-WITH CHECK (knowledgebase.can_manage_facets());
+USING (knowledgebase.is_kb_admin())
+WITH CHECK (knowledgebase.is_kb_admin());
 
 DROP POLICY IF EXISTS ingestion_runs_own ON knowledgebase.ingestion_runs;
 CREATE POLICY ingestion_runs_own ON knowledgebase.ingestion_runs FOR ALL TO authenticated

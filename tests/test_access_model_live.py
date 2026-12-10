@@ -336,7 +336,7 @@ class AccessModelLive(unittest.TestCase):
                 "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=PARENT
             )
             self.assertEqual(res_table_leak_parent.stdout.strip(), "0")
-            # Users who can read a linked doc (OTHER) or manage facets (INGESTER) can still select it
+            # Only users who can read a linked doc (OTHER) select it; ingest rights in another tenant do not help
             res_table_other = as_principal(
                 "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=OTHER
             )
@@ -344,7 +344,7 @@ class AccessModelLive(unittest.TestCase):
             res_table_ingester = as_principal(
                 "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=INGESTER
             )
-            self.assertEqual(res_table_ingester.stdout.strip(), "1")
+            self.assertEqual(res_table_ingester.stdout.strip(), "0")
             tok_t1 = self.token(p_tenant_id=f"'{T1}'", p_include_global="false")
             res_tok_leak = as_principal(
                 f"SELECT count(*) FROM knowledgebase.get_facets(p_kb_token => '{tok_t1}') WHERE facet_key = 'acl-t2-only'",
@@ -353,6 +353,52 @@ class AccessModelLive(unittest.TestCase):
             self.assertEqual(res_tok_leak.stdout.strip(), "0")
         finally:
             ok("DELETE FROM knowledgebase.facets WHERE facet_key IN ('acl-facet', 'acl-t2-only')")
+
+    def test_ensure_facets_shares_keys_without_leaking_or_relabelling(self):
+        ok("INSERT INTO knowledgebase.facets (facet_type, facet_key, label) VALUES "
+           "('t', 'acl-shared', 'T2 label'), ('t', 'acl-own', 'old')")
+        ok("INSERT INTO knowledgebase.document_facets (document_id, facet_id) "
+           "SELECT d.id, f.id FROM knowledgebase.documents d, knowledgebase.facets f "
+           "WHERE (d.document_key, f.facet_key) IN (('acl-t2', 'acl-shared'), ('acl-t1', 'acl-own'))")
+        payload = json.dumps([
+            {"facet_type": "t", "facet_key": key, "label": "T1 label"}
+            for key in ("acl-shared", "acl-own", "acl-fresh", "acl-fresh")
+        ])
+        call = f"SELECT * FROM knowledgebase.ensure_facets('{payload}')"
+        labels = "SELECT string_agg(facet_key || '=' || label, ',' ORDER BY facet_key) FROM knowledgebase.facets WHERE facet_key LIKE 'acl-%'"
+        try:
+            res = as_principal(f"SELECT string_agg(facet_key, ',' ORDER BY facet_key) FROM ({call}) e", user=INGESTER)
+            self.assertEqual(res.stdout.strip(), "acl-fresh,acl-own,acl-shared", res.stderr)
+            # Another tenant's label is untouched, the caller's own one is updated.
+            res = as_principal(f"{call} \\g /dev/null\nRESET ROLE; {labels}", user=INGESTER)
+            self.assertEqual(res.stdout.strip(), "acl-fresh=T1 label,acl-own=T1 label,acl-shared=T2 label", res.stderr)
+            # No ingest permission: refused. Direct table writes: refused even with it.
+            self.assertIn("permission is required", as_principal(call, user=STAFF).stderr)
+            self.assertIn("permission denied", as_principal(call, role="anon").stderr)
+            res = as_principal(
+                "INSERT INTO knowledgebase.facets (facet_type, facet_key, label) VALUES ('t', 'acl-direct', 'x')",
+                user=INGESTER,
+            )
+            self.assertIn("row-level security", res.stderr)
+            res = as_principal(
+                f"UPDATE knowledgebase.facets SET label = 'hacked'; RESET ROLE; {labels}", user=INGESTER
+            )
+            self.assertNotIn("hacked", res.stdout)
+            # sync_document links a facet that the caller cannot see yet.
+            doc = json.dumps({"document_key": "acl-sync", "title": "s", "top_level_category": "articles",
+                              "tenant_id": T1, "checksum": "x"})
+            ok(f"INSERT INTO api.test_grants VALUES ('{INGESTER}', '{T1}', 'knowledgebase.read', NULL)")
+            res = as_principal(
+                f"SELECT knowledgebase.sync_document('{doc}', p_facets => '{payload}') \\g /dev/null\n"
+                "SELECT string_agg(f.facet_key, ',' ORDER BY f.facet_key) FROM knowledgebase.document_facets df "
+                "JOIN knowledgebase.facets f ON f.id = df.facet_id "
+                "JOIN knowledgebase.documents d ON d.id = df.document_id WHERE d.document_key = 'acl-sync'",
+                user=INGESTER,
+            )
+            self.assertEqual(res.stdout.strip(), "acl-fresh,acl-own,acl-shared", res.stderr)
+        finally:
+            ok(f"DELETE FROM api.test_grants WHERE user_id = '{INGESTER}' AND permission = 'knowledgebase.read'")
+            ok("DELETE FROM knowledgebase.facets WHERE facet_key LIKE 'acl-%'")
 
     # ---------------------------------------------------------------- document_key spaces
 

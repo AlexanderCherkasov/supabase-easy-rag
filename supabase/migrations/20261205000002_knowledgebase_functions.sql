@@ -1225,6 +1225,56 @@ END;
 $$;
 
 
+-- Create the given facets (or find the existing ones) and return their ids, for linking to documents.
+-- facet_key is unique across tenants while facets RLS hides rows the caller has no document for, so
+-- this SECURITY DEFINER function is the only facet write path for ingestion. It answers solely for
+-- the keys passed in and never says whether a row already existed.
+-- An existing row is updated only when every document linked to it is writable by the caller, so one
+-- tenant cannot relabel a facet another tenant uses.
+--
+-- p_facets: [{facet_type, facet_key, label, sort_order, metadata}]
+CREATE OR REPLACE FUNCTION knowledgebase.ensure_facets(p_facets JSONB)
+RETURNS TABLE (facet_key TEXT, facet_id UUID)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions, knowledgebase
+AS $$
+#variable_conflict use_column
+BEGIN
+    IF NOT knowledgebase.can_manage_facets() THEN
+        RAISE EXCEPTION 'ensure_facets: knowledgebase.ingest permission is required' USING ERRCODE = '42501';
+    END IF;
+
+    INSERT INTO knowledgebase.facets AS f (facet_type, facet_key, label, sort_order, metadata)
+    SELECT DISTINCT ON (x.facet_key)
+           x.facet_type, x.facet_key, x.label, COALESCE(x.sort_order, 0), COALESCE(x.metadata, '{}'::jsonb)
+    FROM jsonb_to_recordset(COALESCE(p_facets, '[]'::jsonb)) AS x(
+        facet_type TEXT, facet_key TEXT, label TEXT, sort_order INT, metadata JSONB
+    )
+    ORDER BY x.facet_key
+    ON CONFLICT (facet_key) DO UPDATE SET
+        facet_type = EXCLUDED.facet_type,
+        label = EXCLUDED.label,
+        sort_order = EXCLUDED.sort_order,
+        metadata = EXCLUDED.metadata
+    -- CASE: the per-document check runs only when something would change.
+    WHERE CASE
+        WHEN (f.facet_type, f.label, f.sort_order, f.metadata)
+             IS NOT DISTINCT FROM (EXCLUDED.facet_type, EXCLUDED.label, EXCLUDED.sort_order, EXCLUDED.metadata)
+        THEN FALSE
+        ELSE NOT EXISTS (
+            SELECT 1 FROM knowledgebase.document_facets df
+            WHERE df.facet_id = f.id AND NOT knowledgebase.can_write_document(df.document_id)
+        )
+    END;
+
+    RETURN QUERY
+    SELECT f.facet_key, f.id
+    FROM knowledgebase.facets f
+    WHERE f.facet_key IN (SELECT x ->> 'facet_key' FROM jsonb_array_elements(COALESCE(p_facets, '[]'::jsonb)) AS x);
+END;
+$$;
+
 -- ============================================================================
 -- Ingestion API: one document = one transaction.
 -- ============================================================================
@@ -1234,7 +1284,7 @@ $$;
 -- retries the document instead of skipping it on a fingerprint that was saved early.
 --
 -- SECURITY INVOKER: every write goes through the caller's RLS policies, exactly as
--- direct table writes would.
+-- direct table writes would. Facets are the exception, see knowledgebase.ensure_facets.
 --
 -- p_document: {document_key, title, top_level_category, metadata, checksum,
 --              tenant_id?, scope_id?, owner_id?}
@@ -1327,21 +1377,8 @@ BEGIN
     );
 
     IF jsonb_array_length(COALESCE(p_facets, '[]'::jsonb)) > 0 THEN
-        WITH upserted AS (
-            INSERT INTO knowledgebase.facets AS f (facet_type, facet_key, label, sort_order, metadata)
-            SELECT x.facet_type, x.facet_key, x.label, COALESCE(x.sort_order, 0), COALESCE(x.metadata, '{}'::jsonb)
-            FROM jsonb_to_recordset(p_facets) AS x(
-                facet_type TEXT, facet_key TEXT, label TEXT, sort_order INT, metadata JSONB
-            )
-            ON CONFLICT (facet_key) DO UPDATE SET
-                facet_type = EXCLUDED.facet_type,
-                label = EXCLUDED.label,
-                sort_order = EXCLUDED.sort_order,
-                metadata = EXCLUDED.metadata
-            RETURNING f.id
-        )
         INSERT INTO knowledgebase.document_facets (document_id, facet_id)
-        SELECT v_doc_id, upserted.id FROM upserted
+        SELECT v_doc_id, e.facet_id FROM knowledgebase.ensure_facets(p_facets) AS e
         ON CONFLICT (document_id, facet_id) DO NOTHING;
     END IF;
 
@@ -1388,6 +1425,8 @@ GRANT EXECUTE ON FUNCTION knowledgebase.list_vector_indexes(UUID) TO authenticat
 
 -- Ingestion (SECURITY INVOKER: the caller's RLS policies apply to every write).
 GRANT EXECUTE ON FUNCTION knowledgebase.sync_document(JSONB, JSONB, JSONB, JSONB) TO authenticated;
+-- SECURITY DEFINER, checks can_manage_facets() itself.
+GRANT EXECUTE ON FUNCTION knowledgebase.ensure_facets(JSONB) TO authenticated;
 
 -- KB-admin token management (checked inside).
 GRANT EXECUTE ON FUNCTION knowledgebase.create_access_token(TEXT, UUID, UUID, BOOLEAN, TEXT[], TIMESTAMPTZ, BOOLEAN, JSONB) TO authenticated;

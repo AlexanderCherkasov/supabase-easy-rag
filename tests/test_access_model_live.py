@@ -202,6 +202,27 @@ class AccessModelLive(unittest.TestCase):
         )
         self.assertEqual(set(res.stdout.strip().split(",")), {"t1", "t1-scope"})
 
+    def test_removed_tenant_member_cannot_read_tenant_doc_they_uploaded(self):
+        # A tenant document whose owner_id is a user without knowledgebase.read in that tenant
+        # (e.g. an ex-member who originally uploaded it, or an ingest-only user) must not be readable
+        # via owner_id bypass — tenant_id takes precedence over owner_id.
+        ok(
+            "INSERT INTO knowledgebase.documents "
+            "(document_key, title, top_level_category, owner_id, tenant_id, scope_id, checksum) "
+            f"VALUES ('acl-t1-exmember', 't1-exmember', 'articles', '{OTHER}', '{T1}', NULL, 'x')"
+        )
+        ok(
+            "INSERT INTO knowledgebase.chunks (document_id, content) "
+            f"SELECT id, '{WORD} t1-exmember' FROM knowledgebase.documents WHERE document_key = 'acl-t1-exmember'"
+        )
+        try:
+            self.assertNotIn("t1-exmember", self.read(OTHER))
+            self.assertNotIn("t1-exmember", self.table_read(OTHER))
+            self.assertIn("t1-exmember", self.read(STAFF))
+            self.assertIn("t1-exmember", self.table_read(STAFF))
+        finally:
+            ok("DELETE FROM knowledgebase.documents WHERE document_key = 'acl-t1-exmember'")
+
     def test_filters_only_narrow(self):
         self.assertEqual(self.read(STAFF, extra=f", p_tenant_id => '{T1}', p_include_global => false"), {"t1", "t1-scope"})
         self.assertEqual(self.read(STAFF, extra=f", p_tenant_id => '{T2}'"), {"global"})
@@ -302,11 +323,28 @@ class AccessModelLive(unittest.TestCase):
                 "SELECT document_count FROM knowledgebase.get_facets() WHERE facet_key = 'acl-facet'", user=STAFF
             )
             self.assertEqual(res.stdout.strip(), "3")
-            # Tenant-2-only facet must not leak to STAFF or a T1-scoped token (no 0-count metadata leak)
+            # Tenant-2-only facet must not leak via get_facets() OR direct table SELECT
             res_leak = as_principal(
                 "SELECT count(*) FROM knowledgebase.get_facets() WHERE facet_key = 'acl-t2-only'", user=STAFF
             )
             self.assertEqual(res_leak.stdout.strip(), "0")
+            res_table_leak_staff = as_principal(
+                "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=STAFF
+            )
+            self.assertEqual(res_table_leak_staff.stdout.strip(), "0")
+            res_table_leak_parent = as_principal(
+                "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=PARENT
+            )
+            self.assertEqual(res_table_leak_parent.stdout.strip(), "0")
+            # Users who can read a linked doc (OTHER) or manage facets (INGESTER) can still select it
+            res_table_other = as_principal(
+                "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=OTHER
+            )
+            self.assertEqual(res_table_other.stdout.strip(), "1")
+            res_table_ingester = as_principal(
+                "SELECT count(*) FROM knowledgebase.facets WHERE facet_key = 'acl-t2-only'", user=INGESTER
+            )
+            self.assertEqual(res_table_ingester.stdout.strip(), "1")
             tok_t1 = self.token(p_tenant_id=f"'{T1}'", p_include_global="false")
             res_tok_leak = as_principal(
                 f"SELECT count(*) FROM knowledgebase.get_facets(p_kb_token => '{tok_t1}') WHERE facet_key = 'acl-t2-only'",

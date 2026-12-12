@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -89,7 +90,7 @@ class DocumentSyncer:
         self.schema_name = schema_name
         self.enable_chunking = enable_chunking if enable_chunking is not None else True
         self.chunk_size = chunk_size or 800
-        self.chunk_overlap = chunk_overlap or 100
+        self.chunk_overlap = 100 if chunk_overlap is None else chunk_overlap
 
     def _table(self, name: str):
         return self.client.schema(self.schema_name).table(name)
@@ -113,7 +114,7 @@ class DocumentSyncer:
         """Sync markdown files. Owner handling per RAG with Permissions guide:
 
         - owner_id: explicit UUID to assign to all synced docs (overrides metadata)
-        - visibility: 'private' (default, assign owner), 'public' (owner_id = NULL, readable by all authenticated)
+        - visibility: 'private' (default, assign owner), 'public' (owner_id = NULL, subject to global read permissions)
         - enable_chunking: True to split into chunks, False to store whole doc as single chunk
         - max_workers: Number of parallel worker threads for batch ingestion
         - force: If True, re-processes and re-chunks all documents regardless of checksum
@@ -159,6 +160,10 @@ class DocumentSyncer:
             parsed_docs: list[ParsedDocument] = [
                 parse_markdown_document(f, source_root) for f in markdown_files
             ]
+            # Resolve the same private destination for both comparison and writing.
+            # An omitted owner in the SQL API can target a global document for KB admins.
+            if tenant_id is None and visibility == "private" and not owner_id and caller_id:
+                parsed_docs = [doc if doc.owner_id else replace(doc, owner_id=caller_id) for doc in parsed_docs]
             doc_keys = [doc.document_key for doc in parsed_docs]
 
             # 3. Check existing document checksums scoped to tenant/scope. document_key is unique
@@ -192,13 +197,7 @@ class DocumentSyncer:
                 rows = rows_by_key.get(doc.document_key, [])
                 if tenant_id is None:
                     owner = owner_id or doc.owner_id
-                    if owner is not None:
-                        owners: tuple[str | None, ...] = (owner,)
-                    elif visibility == "public":
-                        owners = (None,)
-                    else:  # same order as sync_document: the caller's own document, then the global one
-                        owners = (caller_id, None)
-                    rows = [r for o in owners for r in rows if r.get("owner_id") == o]
+                    rows = [r for r in rows if r.get("owner_id") == owner]
                 if rows:
                     existing_map[doc.document_key] = rows[0]
 
@@ -298,9 +297,10 @@ class DocumentSyncer:
         use_chunking = enable_chunking if enable_chunking is not None else self.enable_chunking
         return {
             "chunker_version": CHUNKER_VERSION,
+            "ingestion_version": "full-text-unicode-facets-v1",
             "enable_chunking": bool(use_chunking),
             "chunk_size": chunk_size or self.chunk_size,
-            "chunk_overlap": chunk_overlap or self.chunk_overlap,
+            "chunk_overlap": self.chunk_overlap if chunk_overlap is None else chunk_overlap,
             "embedding_provider": type(self.provider).__name__,
             "embedding_model": _provider_model(self.provider),
         }
@@ -322,7 +322,7 @@ class DocumentSyncer:
 
         use_chunking = enable_chunking if enable_chunking is not None else self.enable_chunking
         c_size = chunk_size or self.chunk_size
-        c_overlap = chunk_overlap or self.chunk_overlap
+        c_overlap = self.chunk_overlap if chunk_overlap is None else chunk_overlap
 
         doc_chunks: dict[str, list[Chunk]] = {}
         all_texts: list[str] = []
@@ -334,12 +334,12 @@ class DocumentSyncer:
                 chunk_overlap=c_overlap,
                 enable_chunking=use_chunking,
             )
-            # fallback: nothing chunkable -> keep doc content (capped safely) as one sectionless chunk
             if not chunks:
-                safe_content = doc.content[:4000]
-                chunks = [Chunk(content=safe_content, chunk_index=0, char_count=len(safe_content), token_count=min(doc.token_count or 0, 1000))]
+                # Heading-only documents still need a searchable representation.
+                chunks = [Chunk(content=doc.content, chunk_index=0, char_count=len(doc.content),
+                                token_count=doc.token_count or 0)]
             doc_chunks[doc.document_key] = chunks
-            all_texts.extend(c.content[:4000] for c in chunks)
+            all_texts.extend(c.content for c in chunks)
 
         # Embed before any write: a provider failure leaves the database untouched.
         embeddings = self.provider.embed_texts(all_texts)
@@ -408,6 +408,7 @@ class DocumentSyncer:
                     "facet_type": f.facet_type,
                     "facet_key": f.facet_key,
                     "label": f.label,
+                    "parent_facet_key": f.parent_facet_key,
                     "sort_order": f.sort_order,
                     "metadata": f.metadata,
                 }

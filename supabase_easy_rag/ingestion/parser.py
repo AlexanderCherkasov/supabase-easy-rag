@@ -11,23 +11,12 @@ from supabase_easy_rag.core.models import (
     ParsedDocument,
     SectionDefinition,
 )
+from supabase_easy_rag.ingestion.facets import build_facets_for_file, display_label, normalize_key
 
 _METADATA_LINE_RE = re.compile(r"^-\s+\*\*(.+?)\*\*:\s*(.+?)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 _SECTION_HEADING_RE = re.compile(r"^(#{2,6})\s+(.*\S)\s*$")
 _SPLIT_LIST_RE = re.compile(r"\s*,\s*")
-
-
-def normalize_key(value: str) -> str:
-    normalized = re.sub(r"[^a-zA-Z0-9]+", "_", value.strip().lower())
-    normalized = re.sub(r"_+", "_", normalized).strip("_")
-    return normalized or "unknown"
-
-
-def display_label(value: str) -> str:
-    trimmed = re.sub(r"^\d+[_\-\s]*", "", value.strip())
-    cleaned = re.sub(r"[_\-]+", " ", trimmed).strip()
-    return cleaned or value.strip()
 
 
 def document_key_for_path(file_path: Path, source_root: Path) -> str:
@@ -148,8 +137,6 @@ def split_section_blocks(
 def parse_markdown_document(
     file_path: Path, source_root: Path
 ) -> ParsedDocument:
-    from supabase_easy_rag.ingestion.facets import build_facets_for_file
-
     content = file_path.read_text(encoding="utf-8")
     metadata = extract_metadata_block(content)
     all_facets, top_level_category, facet_path = build_facets_for_file(

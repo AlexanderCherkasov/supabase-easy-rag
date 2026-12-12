@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from supabase_easy_rag.core.models import ParsedDocument
 from supabase_easy_rag.ingestion.chunker import chunk_document
+from supabase_easy_rag.ingestion.facets import build_facets_for_file, normalize_key
 from supabase_easy_rag.ingestion.parser import (
     checksum_for_text,
     extract_sections,
@@ -129,7 +131,7 @@ class SyncWritePath(unittest.TestCase):
         _sync(first, [doc])
         stored = first.client.schema.return_value.rpc.call_args[0][1]["p_document"]["checksum"]
         self.assertNotEqual(stored, doc.checksum)
-        existing = [{"id": "d1", "document_key": "doc", "checksum": stored}]
+        existing = [{"id": "d1", "document_key": "doc", "checksum": stored, "owner_id": "me"}]
 
         same = self._syncer()
         self.assertEqual(_sync(same, [_parsed()], existing)["files_changed"], 0)
@@ -149,14 +151,48 @@ class SyncWritePath(unittest.TestCase):
 
         # Someone else's document with the same key and text is not ours.
         self.assertEqual(changed({"other": stored}), 1)
-        # Own document wins over the global one; the global one counts when there is no own copy.
+        # A private sync only considers the personal copy.
         self.assertEqual(changed({None: stored, "me": "old"}), 1)
         self.assertEqual(changed({None: "old", "me": stored}), 0)
-        self.assertEqual(changed({None: stored}), 0)
+        self.assertEqual(changed({None: stored}), 1)
         # An explicit space is compared only with itself.
         self.assertEqual(changed({"me": stored}, visibility="public"), 1)
         self.assertEqual(changed({None: stored, "me": "old"}, visibility="public"), 0)
         self.assertEqual(changed({None: stored}, owner_id="me"), 1)
+
+    def test_private_sync_sets_owner_even_when_a_global_document_exists(self):
+        syncer = self._syncer()
+        _sync(syncer, [_parsed()])
+        params = syncer.client.schema.return_value.rpc.call_args.args[1]
+        self.assertEqual(params["p_document"]["owner_id"], "me")
+
+    def test_explicit_zero_overlap_and_complete_embedding_input(self):
+        syncer = self._syncer(chunk_overlap=0)
+        self.assertEqual(syncer._fingerprint_config()["chunk_overlap"], 0)
+        self.assertEqual(self._syncer()._fingerprint_config(chunk_overlap=0)["chunk_overlap"], 0)
+        override = self._syncer(chunk_overlap=5)
+        _sync(override, [_parsed("a" * 30)], chunk_size=10, chunk_overlap=0)
+        chunks = override.client.schema.return_value.rpc.call_args.args[1]["p_chunks"]
+        self.assertEqual(len(chunks), 3)
+        for text, enabled in [("a" * 5100, False), ("## " + "x" * 5100, True)]:
+            with patch.object(syncer.provider, "embed_texts", wraps=syncer.provider.embed_texts) as embed:
+                _sync(syncer, [_parsed(text)], enable_chunking=enabled)
+                params = syncer.client.schema.return_value.rpc.call_args.args[1]
+                self.assertEqual(embed.call_args.args[0], [text])
+                self.assertEqual(params["p_chunks"][0]["content"], text)
+
+    def test_unicode_keys_and_parent_chain(self):
+        self.assertEqual(normalize_key(" A-B C "), "a_b_c")
+        self.assertEqual(normalize_key("CAFÉ"), normalize_key("cafe\u0301"))
+        root = Path("/fake")
+        facets, _, _ = build_facets_for_file(root / "Dept" / "Archive" / "doc.md",
+                                             root, {"tags": "Отчёты, Договоры"})
+        self.assertEqual([f.facet_key for f in facets if f.facet_type == "tags"],
+                         ["tags:отчёты", "tags:договоры"])
+        syncer = self._syncer()
+        _sync(syncer, [replace(_parsed(), facets=facets)])
+        params = syncer.client.schema.return_value.rpc.call_args.args[1]
+        self.assertEqual(params["p_facets"][1]["parent_facet_key"], "path:dept")
 
     def test_fingerprint_is_stable_and_content_sensitive(self):
         cfg = {"a": 1}

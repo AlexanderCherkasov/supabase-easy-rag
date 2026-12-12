@@ -92,6 +92,13 @@ class PrincipalResolution(unittest.TestCase):
         self.assertIsNone(rec.calls[0][1]["p_kb_token"])
         self.assertIsNone(rec.calls[1][1]["p_kb_token"])
 
+    def test_facets_follow_the_clients_search_scope(self):
+        client, rec = _client(user_jwt=USER_JWT, tenant_id=TENANT, scope_id=TENANT, include_global=False)
+        client.get_facets()
+        self.assertEqual(rec.calls[0][1]["p_tenant_id"], TENANT)
+        self.assertEqual(rec.calls[0][1]["p_scope_id"], TENANT)
+        self.assertFalse(rec.calls[0][1]["p_include_global"])
+
     def test_for_user_and_for_token_switch_principal(self):
         base = EasyRagClient(config=_config(), kb_token="kb_live_a", tenant_id=TENANT)
         as_user = base.for_user(USER_JWT)

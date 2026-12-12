@@ -43,9 +43,11 @@ jobs:
         env:
           PGPASSWORD: postgres
         run: |
-          psql -h localhost -p 5432 -U postgres -d postgres -f sql/local_init/00_init_supabase_shim.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261205000001_knowledgebase_schema.sql
-          psql -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261205000002_knowledgebase_functions.sql
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U postgres -d postgres -f sql/local_init/00_init_supabase_shim.sql
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261205000001_knowledgebase_schema.sql
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261205000002_knowledgebase_functions.sql
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U postgres -d postgres -f tests/upgrade_0_9_5.sql
+          psql -v ON_ERROR_STOP=1 -1 -h localhost -p 5432 -U postgres -d postgres -f supabase/migrations/20261212000003_scoped_facets.sql
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5

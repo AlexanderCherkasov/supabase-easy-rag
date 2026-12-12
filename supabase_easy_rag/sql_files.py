@@ -10,6 +10,7 @@ from pathlib import Path
 SQL_FILES = (
     "20261205000001_knowledgebase_schema.sql",
     "20261205000002_knowledgebase_functions.sql",
+    "20261212000003_scoped_facets.sql",
 )
 
 

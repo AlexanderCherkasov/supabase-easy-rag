@@ -280,11 +280,19 @@ class _ClientCore:
         facet_filter: FacetFilterInput | None,
         kb_token: str | None,
     ) -> tuple[str, dict[str, Any]]:
-        return "get_facets", {
+        params: dict[str, Any] = {
             "p_facet_type": facet_type,
             "p_facet_filter": normalize_facet_filter(facet_filter),
             "p_kb_token": self.kb_token if kb_token is _UNSET else kb_token,
         }
+
+        if self.tenant_id or self.scope_id or not self.include_global:
+            params.update(
+                p_tenant_id=_uuid_or_none(self.tenant_id, "tenant_id"),
+                p_scope_id=_uuid_or_none(self.scope_id, "scope_id"),
+                p_include_global=self.include_global,
+            )
+        return "get_facets", params
 
     @staticmethod
     def _create_token_call(

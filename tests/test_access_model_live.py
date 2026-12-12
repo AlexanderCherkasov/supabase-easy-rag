@@ -309,18 +309,21 @@ class AccessModelLive(unittest.TestCase):
         self.assertEqual(res.stdout.strip(), f"{WORD} global")
 
     def test_facet_counts_respect_principal(self):
-        ok("INSERT INTO knowledgebase.facets (facet_type, facet_key, label) VALUES "
-           "('t', 'acl-facet', 'f'), ('t', 'acl-t2-only', 't2 only') "
-           "ON CONFLICT (facet_key) DO NOTHING")
-        ok("INSERT INTO knowledgebase.document_facets (document_id, facet_id) "
-           "SELECT d.id, f.id FROM knowledgebase.documents d, knowledgebase.facets f "
-           "WHERE d.document_key LIKE 'acl-%' AND f.facet_key = 'acl-facet' ON CONFLICT DO NOTHING")
-        ok("INSERT INTO knowledgebase.document_facets (document_id, facet_id) "
-           "SELECT d.id, f.id FROM knowledgebase.documents d, knowledgebase.facets f "
-           "WHERE d.document_key = 'acl-t2' AND f.facet_key = 'acl-t2-only' ON CONFLICT DO NOTHING")
+        ok("""
+            INSERT INTO knowledgebase.document_facets (document_id, facet_id)
+            SELECT d.id, e.facet_id FROM knowledgebase.documents d
+            CROSS JOIN LATERAL knowledgebase.ensure_facets(
+                '[{"facet_type":"t","facet_key":"acl-facet","label":"f"}]', d.id) e
+            WHERE d.document_key LIKE 'acl-%';
+            INSERT INTO knowledgebase.document_facets (document_id, facet_id)
+            SELECT d.id, e.facet_id FROM knowledgebase.documents d
+            CROSS JOIN LATERAL knowledgebase.ensure_facets(
+                '[{"facet_type":"t","facet_key":"acl-t2-only","label":"t2 only"}]', d.id) e
+            WHERE d.document_key = 'acl-t2';
+        """)
         try:
             res = as_principal(
-                "SELECT document_count FROM knowledgebase.get_facets() WHERE facet_key = 'acl-facet'", user=STAFF
+                "SELECT sum(document_count) FROM knowledgebase.get_facets() WHERE facet_key = 'acl-facet'", user=STAFF
             )
             self.assertEqual(res.stdout.strip(), "3")
             # Tenant-2-only facet must not leak via get_facets() OR direct table SELECT
@@ -354,51 +357,73 @@ class AccessModelLive(unittest.TestCase):
         finally:
             ok("DELETE FROM knowledgebase.facets WHERE facet_key IN ('acl-facet', 'acl-t2-only')")
 
-    def test_ensure_facets_shares_keys_without_leaking_or_relabelling(self):
-        ok("INSERT INTO knowledgebase.facets (facet_type, facet_key, label) VALUES "
-           "('t', 'acl-shared', 'T2 label'), ('t', 'acl-own', 'old')")
-        ok("INSERT INTO knowledgebase.document_facets (document_id, facet_id) "
-           "SELECT d.id, f.id FROM knowledgebase.documents d, knowledgebase.facets f "
-           "WHERE (d.document_key, f.facet_key) IN (('acl-t2', 'acl-shared'), ('acl-t1', 'acl-own'))")
-        payload = json.dumps([
-            {"facet_type": "t", "facet_key": key, "label": "T1 label"}
-            for key in ("acl-shared", "acl-own", "acl-fresh", "acl-fresh")
-        ])
-        call = f"SELECT * FROM knowledgebase.ensure_facets('{payload}')"
-        labels = "SELECT string_agg(facet_key || '=' || label, ',' ORDER BY facet_key) FROM knowledgebase.facets WHERE facet_key LIKE 'acl-%'"
+    def test_scoped_facets_and_write_only_import(self):
+        def sync(tenant, label, scope=None):
+            doc = json.dumps(dict(document_key="acl-import", title=label, tenant_id=tenant,
+                                  checksum=label, scope_id=scope, top_level_category="articles"))
+            facets = json.dumps([
+                dict(facet_type="t", facet_key="acl-child", label=label, parent_facet_key="acl-parent",
+                     metadata={"name": label}),
+                dict(facet_type="t", facet_key="acl-parent", label="parent"),
+                dict(facet_type="t", facet_key="acl-parent", label="parent"),
+            ])
+            chunks = json.dumps([{"chunk_index": 0, "content": WORD}])
+            return f"SELECT knowledgebase.sync_document('{doc}', '[]', '{chunks}', '{facets}')"
+
+        def save(sql, user):
+            res = as_principal(sql + " \\g /dev/null\nCOMMIT; BEGIN", user=user)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        def label_for(user):
+            res = as_principal("""SELECT c.label, p.facet_key, c.metadata ->> 'name'
+                FROM knowledgebase.facets c JOIN knowledgebase.facets p ON c.parent_facet_id = p.id
+                WHERE c.facet_key = 'acl-child'""", user=user)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip()
+
+        ok(f"INSERT INTO api.test_grants VALUES ('{OTHER}', '{T2}', 'knowledgebase.ingest', NULL)")
         try:
-            res = as_principal(f"SELECT string_agg(facet_key, ',' ORDER BY facet_key) FROM ({call}) e", user=INGESTER)
-            self.assertEqual(res.stdout.strip(), "acl-fresh,acl-own,acl-shared", res.stderr)
-            # Another tenant's label is untouched, the caller's own one is updated.
-            res = as_principal(f"{call} \\g /dev/null\nRESET ROLE; {labels}", user=INGESTER)
-            self.assertEqual(res.stdout.strip(), "acl-fresh=T1 label,acl-own=T1 label,acl-shared=T2 label", res.stderr)
-            # No ingest permission: refused. Direct table writes: refused even with it.
-            self.assertIn("permission is required", as_principal(call, user=STAFF).stderr)
-            self.assertIn("permission denied", as_principal(call, role="anon").stderr)
-            res = as_principal(
-                "INSERT INTO knowledgebase.facets (facet_type, facet_key, label) VALUES ('t', 'acl-direct', 'x')",
-                user=INGESTER,
-            )
-            self.assertIn("row-level security", res.stderr)
-            res = as_principal(
-                f"UPDATE knowledgebase.facets SET label = 'hacked'; RESET ROLE; {labels}", user=INGESTER
-            )
-            self.assertNotIn("hacked", res.stdout)
-            # sync_document links a facet that the caller cannot see yet.
-            doc = json.dumps({"document_key": "acl-sync", "title": "s", "top_level_category": "articles",
-                              "tenant_id": T1, "checksum": "x"})
-            ok(f"INSERT INTO api.test_grants VALUES ('{INGESTER}', '{T1}', 'knowledgebase.read', NULL)")
-            res = as_principal(
-                f"SELECT knowledgebase.sync_document('{doc}', p_facets => '{payload}') \\g /dev/null\n"
-                "SELECT string_agg(f.facet_key, ',' ORDER BY f.facet_key) FROM knowledgebase.document_facets df "
-                "JOIN knowledgebase.facets f ON f.id = df.facet_id "
-                "JOIN knowledgebase.documents d ON d.id = df.document_id WHERE d.document_key = 'acl-sync'",
-                user=INGESTER,
-            )
-            self.assertEqual(res.stdout.strip(), "acl-fresh,acl-own,acl-shared", res.stderr)
+            save(sync(T1, "old"), INGESTER)
+            save(sync(T2, "second"), OTHER)
+            save(sync(T1, "first"), INGESTER)
+            self.assertEqual(label_for(STAFF), "first|acl-parent|first")
+            self.assertEqual(label_for(OTHER), "second|acl-parent|second")
+            for table in ("documents", "chunks", "facets", "document_facets"):
+                res = as_principal(f"SELECT count(*) FROM knowledgebase.{table}", user=INGESTER)
+                self.assertEqual(res.stdout.strip(), "0", res.stderr)
+            # All matching ids must participate in the selective prefilter, even for one key.
+            for user, title in ((STAFF, "first"), (OTHER, "second")):
+                res = as_principal(titles_sql(""", p_facet_filter => '{"all":["acl-child"]}'"""), user=user)
+                self.assertEqual(res.stdout.strip(), title, res.stderr)
+            # A principal who can read both tenants still gets only the requested project.
+            scoped = f"SELECT label FROM knowledgebase.get_facets('t', NULL, NULL, '{T2}', NULL, false) " \
+                     "WHERE facet_key = 'acl-child'"
+            self.assertEqual(ok(scoped), "second")
+            self.assertEqual(as_principal(scoped, user=STAFF).stdout.strip(), "")
+            self.assertNotEqual(as_principal(sync(T2, "wrong"), user=INGESTER).returncode, 0)
+            self.assertEqual(label_for(OTHER), "second|acl-parent|second")
+            f2 = ok(f"""SELECT f.id FROM knowledgebase.facets f JOIN knowledgebase.document_facets df
+                ON df.facet_id=f.id JOIN knowledgebase.documents d ON d.id=df.document_id
+                WHERE f.facet_key='acl-child' AND d.tenant_id='{T2}'""")
+            d1 = ok("SELECT id FROM knowledgebase.documents WHERE document_key='acl-t1'")
+            res = as_principal(f"INSERT INTO knowledgebase.document_facets VALUES ('{d1}', '{f2}')", user=INGESTER)
+            self.assertIn("document space", res.stderr)
+            self.assertIn("permission is required", as_principal(
+                f"SELECT * FROM knowledgebase.ensure_facets('[]', '{d1}')", user=OTHER).stderr)
+            self.assertIn("permission denied", as_principal(
+                "SELECT * FROM knowledgebase.ensure_facets('[]', NULL)", role="anon").stderr)
+            self.assertIn("row-level security", as_principal(
+                "INSERT INTO knowledgebase.facets (facet_type, facet_key, label) VALUES ('t','acl-direct','x')",
+                user=INGESTER).stderr)
+            # A user authorized in one scope cannot replace a row from another scope.
+            ok(f"INSERT INTO api.test_grants VALUES ('{SCOPED}', '{T1}', 'knowledgebase.ingest', '{SCOPE}')")
+            self.assertNotEqual(as_principal(sync(T1, "moved", SCOPE), user=SCOPED).returncode, 0)
+            self.assertEqual(label_for(STAFF), "first|acl-parent|first")
         finally:
-            ok(f"DELETE FROM api.test_grants WHERE user_id = '{INGESTER}' AND permission = 'knowledgebase.read'")
-            ok("DELETE FROM knowledgebase.facets WHERE facet_key LIKE 'acl-%'")
+            ok(f"DELETE FROM api.test_grants WHERE user_id IN ('{OTHER}', '{SCOPED}') "
+               "AND permission = 'knowledgebase.ingest'")
+            ok("DELETE FROM knowledgebase.documents WHERE document_key = 'acl-import'")
+            ok("DELETE FROM knowledgebase.facets WHERE facet_key IN ('acl-parent','acl-child')")
 
     # ---------------------------------------------------------------- document_key spaces
 
@@ -547,7 +572,7 @@ class AccessModelLive(unittest.TestCase):
 
     def test_public_surface_is_exactly_five_search_rpcs_for_anon(self):
         names = ok(
-            "SELECT string_agg(p.proname, ',' ORDER BY p.proname) FROM pg_proc p "
+            "SELECT string_agg(DISTINCT p.proname, ',' ORDER BY p.proname) FROM pg_proc p "
             "JOIN pg_namespace n ON n.oid = p.pronamespace "
             "WHERE n.nspname = 'knowledgebase' AND has_function_privilege('anon', p.oid, 'EXECUTE')"
         )

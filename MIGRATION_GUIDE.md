@@ -1,6 +1,6 @@
 # Migration Guide — Supabase Cloud
 
-If your Supabase database (`https://your-project.supabase.co`) does not yet have the `knowledgebase` schema (`PGRST106 Invalid schema: knowledgebase`), apply the two core migrations in `supabase/migrations/` via `supabase db push`.
+If your Supabase database (`https://your-project.supabase.co`) does not yet have the `knowledgebase` schema (`PGRST106 Invalid schema: knowledgebase`), apply the migrations in `supabase/migrations/` via `supabase db push`.
 
 ## Setup Steps (2 minutes)
 
@@ -25,6 +25,34 @@ If your Supabase database (`https://your-project.supabase.co`) does not yet have
    uv run python -c "from supabase_easy_rag import EasyRagClient; print(EasyRagClient(supabase_url='https://your-project.supabase.co', supabase_key='sb_publishable_YOUR_KEY', user_jwt='YOUR_USER_JWT').get_facets())"
    ```
    Should return `[]` without `PGRST106` errors.
+
+## Upgrading from 0.9.5 to 0.9.6
+
+Apply `20261212000003_scoped_facets.sql` in one transaction before installing the new SDK.
+Fresh installs need all three migrations in timestamp order. Pause ingestion during the upgrade.
+The migration takes write locks while it splits facet links. It leaves documents, sections,
+chunks and embeddings unchanged.
+
+- Facet identity includes tenant and scope, or personal owner / global space and scope.
+  A user with several projects may see the same key more than once. Use the facet id for
+  tree navigation. Scoped clients now pass the same tenant, scope and global flag to
+  `get_facets` as to search. The original three-argument RPC remains available.
+- Facets used by one space retain their ids and labels. For a previously shared facet there
+  is no reliable way to recover each project's original label. Each space gets a separate
+  row labeled with the key. Original shared and unlinked rows remain under `legacy`
+  for admins. Re-sync the source documents to restore labels and Unicode keys.
+- Use `sync_document` for ingestion. For manual linking, use `ensure_facets(p_facets, p_document_id)`.
+  Pass `parent_facet_key` for hierarchy. The old one-argument form targets the caller's personal
+  space or the global space for admins. Direct links across spaces are rejected. Moving a
+  document to a different space detaches obsolete links.
+- Write-only users can sync documents. The RPC checks write permission on the old and new
+  row. Reading documents, chunks, sections and links still requires read access. Without
+  read access, incremental sync cannot compare checksums and will reprocess the input.
+- The next SDK sync reindexes documents once to rebuild facets and complete embeddings.
+  Embedding providers receive the entire chunk. If a provider rejects a long input, reduce
+  the chunk size. An explicit overlap of zero is honored.
+- A private SDK sync creates a personal copy even if a global document matches. Use
+  `visibility="public"` to update global content with an admin account.
 
 ## Upgrading to 0.9.5: facet isolation between tenants
 
@@ -75,7 +103,7 @@ Behaviour changes:
 
 ## 0.9.0 Architecture & Contract
 
-Apply the two core migrations in `supabase/migrations/` via `supabase db push` (both files are idempotent).
+Apply the migrations in `supabase/migrations/` via `supabase db push` (all files are idempotent).
 
 ### Database RPC Surface
 
@@ -88,8 +116,8 @@ Apply the two core migrations in `supabase/migrations/` via `supabase db push` (
 | Context expansion | `expand_context(p_document_ids, p_kb_token)` | `anon` (with token), `authenticated` |
 | Scoped token admin | `create_access_token`, `list_access_tokens`, `revoke_access_token` | `authenticated` (`is_kb_admin`) |
 | Vector index list | `list_vector_indexes(p_tenant_id)` | `authenticated` |
-| Document ingestion | `sync_document(p_document, p_sections, p_chunks, p_facets)` (SECURITY INVOKER, one transaction) | `authenticated` (table RLS applies) |
-| Facet upsert | `ensure_facets(p_facets)` (SECURITY DEFINER, checks `knowledgebase.ingest`) | `authenticated` |
+| Document ingestion | `sync_document(p_document, p_sections, p_chunks, p_facets)` (SECURITY DEFINER, one transaction) | `authenticated` (document write checks) |
+| Facet upsert | `ensure_facets(p_facets, p_document_id)` (SECURITY DEFINER, checks document write access) | `authenticated` |
 | Vector index DDL | `ensure_vector_index`, `drop_vector_index` | DBA only (`postgres` / `supabase_admin`) |
 
 ### Access Rules (Zero `service_role`)

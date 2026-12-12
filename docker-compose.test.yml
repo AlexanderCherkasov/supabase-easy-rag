@@ -13,6 +13,7 @@ services:
       - ./sql/local_init/00_init_supabase_shim.sql:/docker-entrypoint-initdb.d/00_init_supabase_shim.sql:ro
       - ./supabase/migrations/20261205000001_knowledgebase_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - ./supabase/migrations/20261205000002_knowledgebase_functions.sql:/docker-entrypoint-initdb.d/02_functions.sql:ro
+      - ./supabase/migrations/20261212000003_scoped_facets.sql:/docker-entrypoint-initdb.d/03_scoped_facets.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
       interval: 5s

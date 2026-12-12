@@ -108,6 +108,7 @@ class FacetFilterLivePostgresTests(unittest.TestCase):
             ROOT / "sql" / "local_init" / "00_init_supabase_shim.sql",
             ROOT / "supabase" / "migrations" / "20261205000001_knowledgebase_schema.sql",
             ROOT / "supabase" / "migrations" / "20261205000002_knowledgebase_functions.sql",
+            ROOT / "supabase" / "migrations" / "20261212000003_scoped_facets.sql",
         ):
             r = subprocess.run(
                 ["psql", POSTGRES_URL, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(sql_file)],

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -11,8 +12,8 @@ _SPLIT_LIST_RE = re.compile(r"\s*,\s*")
 
 
 def normalize_key(value: str) -> str:
-    normalized = re.sub(r"[^a-zA-Z0-9]+", "_", value.strip().lower())
-    normalized = re.sub(r"_+", "_", normalized).strip("_")
+    value = unicodedata.normalize("NFC", value.strip().casefold())
+    normalized = re.sub(r"[\W_]+", "_", value).strip("_")
     return normalized or "unknown"
 
 

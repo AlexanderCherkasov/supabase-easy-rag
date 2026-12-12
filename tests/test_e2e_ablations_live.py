@@ -94,12 +94,12 @@ class TestLiveAblationsE2E(unittest.TestCase):
 
             INSERT INTO knowledgebase.facets (facet_type, facet_key, label)
             VALUES ('category', 'test_databases', 'Databases')
-            ON CONFLICT (facet_key) DO UPDATE SET label = EXCLUDED.label
+            ON CONFLICT (facet_key, space_key) DO UPDATE SET label = EXCLUDED.label
             RETURNING id INTO v_facet_db;
 
             INSERT INTO knowledgebase.facets (facet_type, facet_key, label)
             VALUES ('category', 'test_ai', 'AI')
-            ON CONFLICT (facet_key) DO UPDATE SET label = EXCLUDED.label
+            ON CONFLICT (facet_key, space_key) DO UPDATE SET label = EXCLUDED.label
             RETURNING id INTO v_facet_ai;
 
             INSERT INTO knowledgebase.documents (document_key, title, owner_id, checksum)
